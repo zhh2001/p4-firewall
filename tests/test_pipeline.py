@@ -45,6 +45,24 @@ class PipelineArtifactsTest(unittest.TestCase):
         self.assertIn("match_type: EXACT", self.p4info)
         self.assertIn("match_type: LPM", self.p4info)
 
+    def test_p4info_exposes_static_acl(self):
+        for value in (
+            'name: "MyIngress.static_acl"',
+            'name: "meta.ingress_zone"',
+            'name: "meta.egress_zone"',
+            'name: "hdr.ipv4.src_addr"',
+            'name: "hdr.ipv4.dst_addr"',
+            'name: "hdr.ipv4.protocol"',
+            'name: "meta.l4_src_port"',
+            'name: "meta.l4_dst_port"',
+            'name: "MyIngress.acl_allow"',
+            'name: "MyIngress.acl_drop"',
+        ):
+            with self.subTest(value=value):
+                self.assertIn(value, self.p4info)
+
+        self.assertEqual(self.p4info.count("match_type: TERNARY"), 7)
+
     def test_bmv2_json_contains_expected_parser_paths(self):
         states = {
             state["name"]
@@ -76,6 +94,54 @@ class PipelineArtifactsTest(unittest.TestCase):
         self.assertEqual(route["key"][0]["match_type"], "lpm")
         self.assertEqual(route["key"][0]["target"], ["ipv4", "dst_addr"])
         self.assertIn("MyIngress.route_ipv4", route["actions"])
+
+    def test_bmv2_json_contains_static_acl(self):
+        tables = {
+            table["name"]: table
+            for pipeline in self.bmv2["pipelines"]
+            for table in pipeline["tables"]
+        }
+        acl = tables["MyIngress.static_acl"]
+
+        self.assertEqual(acl["max_size"], 128)
+        self.assertEqual(
+            [key["name"] for key in acl["key"]],
+            [
+                "meta.ingress_zone",
+                "meta.egress_zone",
+                "hdr.ipv4.src_addr",
+                "hdr.ipv4.dst_addr",
+                "hdr.ipv4.protocol",
+                "meta.l4_src_port",
+                "meta.l4_dst_port",
+            ],
+        )
+        self.assertTrue(all(key["match_type"] == "ternary" for key in acl["key"]))
+        self.assertEqual(
+            acl["actions"],
+            ["MyIngress.acl_allow", "MyIngress.acl_drop", "NoAction"],
+        )
+
+        actions = {action["name"]: action for action in self.bmv2["actions"]}
+        self.assertEqual(actions["MyIngress.acl_allow"]["runtime_data"], [])
+        self.assertEqual(actions["MyIngress.acl_drop"]["runtime_data"], [])
+        for name, decision in (
+            ("MyIngress.acl_allow", "0x01"),
+            ("MyIngress.acl_drop", "0x02"),
+        ):
+            primitive = actions[name]["primitives"]
+            self.assertEqual(len(primitive), 1)
+            self.assertEqual(primitive[0]["op"], "assign")
+            self.assertEqual(
+                primitive[0]["parameters"],
+                [
+                    {
+                        "type": "field",
+                        "value": ["scalars", "metadata_t.acl_decision"],
+                    },
+                    {"type": "hexstr", "value": decision},
+                ],
+            )
 
     def test_bmv2_json_verifies_and_updates_ipv4_checksum(self):
         ipv4_checksums = [
@@ -121,13 +187,15 @@ class PipelineArtifactsTest(unittest.TestCase):
             }.issubset(assigned_fields)
         )
 
-        self.assertTrue(
-            any(
-                primitive.get("source_info", {}).get("source_fragment")
-                == "hdr.ipv4.ttl = hdr.ipv4.ttl - 1"
-                for primitive in primitives
-            )
-        )
+        ttl_assignments = [
+            primitive
+            for primitive in primitives
+            if primitive["op"] == "assign"
+            and primitive["parameters"][0]
+            == {"type": "field", "value": ["ipv4", "ttl"]}
+        ]
+        self.assertEqual(len(ttl_assignments), 1)
+        self.assertEqual(ttl_assignments[0]["parameters"][1]["type"], "expression")
 
 
 class TopologyTest(unittest.TestCase):

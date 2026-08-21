@@ -13,6 +13,10 @@ const bit<2> ZONE_UNKNOWN = 0;
 const bit<2> ZONE_INSIDE = 1;
 const bit<2> ZONE_OUTSIDE = 2;
 
+const bit<2> ACL_NO_DECISION = 0;
+const bit<2> ACL_ALLOW = 1;
+const bit<2> ACL_DROP = 2;
+
 header ethernet_t {
     mac_addr_t dst_addr;
     mac_addr_t src_addr;
@@ -64,6 +68,9 @@ struct headers_t {
 struct metadata_t {
     bit<2> ingress_zone;
     bit<2> egress_zone;
+    bit<16> l4_src_port;
+    bit<16> l4_dst_port;
+    bit<2> acl_decision;
     bit<1> zone_hit;
     bit<1> route_hit;
     bit<1> forwarded;
@@ -149,6 +156,14 @@ control MyIngress(
         meta.route_hit = 1;
     }
 
+    action acl_allow() {
+        meta.acl_decision = ACL_ALLOW;
+    }
+
+    action acl_drop() {
+        meta.acl_decision = ACL_DROP;
+    }
+
     table ingress_zone {
         key = {
             standard_metadata.ingress_port: exact;
@@ -173,9 +188,31 @@ control MyIngress(
         default_action = NoAction();
     }
 
+    table static_acl {
+        key = {
+            meta.ingress_zone: ternary;
+            meta.egress_zone: ternary;
+            hdr.ipv4.src_addr: ternary;
+            hdr.ipv4.dst_addr: ternary;
+            hdr.ipv4.protocol: ternary;
+            meta.l4_src_port: ternary;
+            meta.l4_dst_port: ternary;
+        }
+        actions = {
+            acl_allow;
+            acl_drop;
+            NoAction;
+        }
+        size = 128;
+        default_action = NoAction();
+    }
+
     apply {
         meta.ingress_zone = ZONE_UNKNOWN;
         meta.egress_zone = ZONE_UNKNOWN;
+        meta.l4_src_port = 0;
+        meta.l4_dst_port = 0;
+        meta.acl_decision = ACL_NO_DECISION;
         meta.zone_hit = 0;
         meta.route_hit = 0;
         meta.forwarded = 0;
@@ -218,6 +255,14 @@ control MyIngress(
         } else if (hdr.ipv4.ttl <= 1) {
             mark_to_drop(standard_metadata);
         } else {
+            if (hdr.tcp.isValid()) {
+                meta.l4_src_port = hdr.tcp.src_port;
+                meta.l4_dst_port = hdr.tcp.dst_port;
+            } else {
+                meta.l4_src_port = hdr.udp.src_port;
+                meta.l4_dst_port = hdr.udp.dst_port;
+            }
+
             ingress_zone.apply();
             if (meta.zone_hit == 0) {
                 mark_to_drop(standard_metadata);
@@ -225,13 +270,19 @@ control MyIngress(
                 ipv4_lpm.apply();
                 if (meta.route_hit == 0) {
                     mark_to_drop(standard_metadata);
-                } else if (meta.ingress_zone == ZONE_INSIDE &&
-                           (meta.egress_zone == ZONE_INSIDE ||
-                            meta.egress_zone == ZONE_OUTSIDE)) {
-                    hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
-                    meta.forwarded = 1;
                 } else {
-                    mark_to_drop(standard_metadata);
+                    static_acl.apply();
+                    if (meta.acl_decision == ACL_DROP) {
+                        mark_to_drop(standard_metadata);
+                    } else if (meta.ingress_zone == ZONE_INSIDE &&
+                               (meta.egress_zone == ZONE_INSIDE ||
+                                (meta.egress_zone == ZONE_OUTSIDE &&
+                                 meta.acl_decision == ACL_ALLOW))) {
+                        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
+                        meta.forwarded = 1;
+                    } else {
+                        mark_to_drop(standard_metadata);
+                    }
                 }
             }
         }
