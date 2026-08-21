@@ -9,13 +9,16 @@ P4_JSON := $(BUILD_DIR)/firewall.json
 P4INFO := $(BUILD_DIR)/firewall.p4info.txtpb
 CONTROLLER := $(BUILD_DIR)/firewall-controller
 CONTROLLER_SOURCES := $(wildcard controller/*.go)
-PYTHON_UNIT_TESTS := tests.test_pipeline tests.test_controller
+PYTHON_UNIT_TESTS := tests.test_pipeline tests.test_controller tests.test_runtime
 
-.PHONY: all build test test-unit test-integration clean
+.PHONY: all build run test test-unit test-integration clean
 
 all: build
 
 build: $(P4_JSON) $(P4INFO) $(CONTROLLER)
+
+run: build
+	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) mininet/run.py
 
 $(P4_JSON) $(P4INFO) &: $(P4_SOURCE)
 	@mkdir -p $(BUILD_DIR)
