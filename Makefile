@@ -36,7 +36,7 @@ test-unit: build
 	$(PYTHON) -m unittest $(PYTHON_UNIT_TESTS) -v
 
 test-integration: build
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tests/test_tcp_integration.py -v
+	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tests/test_integration.py -v
 
 clean:
 	rm -rf -- $(BUILD_DIR)

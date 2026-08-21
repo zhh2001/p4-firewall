@@ -19,7 +19,7 @@ from pathlib import Path
 
 from mininet.log import setLogLevel
 from mininet.net import Mininet
-from scapy.all import AsyncSniffer, Ether, IP, Raw, TCP
+from scapy.all import AsyncSniffer, Ether, IP, Raw, TCP, UDP
 from scapy.layers.inet import checksum
 
 
@@ -104,6 +104,46 @@ connection.close()
 print(base64.b64encode(response).decode("ascii"), flush=True)
 """
 
+UDP_SERVER = """
+import base64
+import socket
+import sys
+
+address = sys.argv[1]
+port = int(sys.argv[2])
+response = base64.b64decode(sys.argv[3])
+expected_size = int(sys.argv[4])
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+    listener.bind((address, port))
+    listener.settimeout(5)
+    print("READY", flush=True)
+    request, peer = listener.recvfrom(expected_size)
+    listener.sendto(response, peer)
+print(base64.b64encode(request).decode("ascii"), flush=True)
+"""
+
+UDP_CLIENT = """
+import base64
+import socket
+import sys
+
+source_address = sys.argv[1]
+source_port = int(sys.argv[2])
+destination_address = sys.argv[3]
+destination_port = int(sys.argv[4])
+request = base64.b64decode(sys.argv[5])
+expected_size = int(sys.argv[6])
+
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
+    connection.settimeout(5)
+    connection.bind((source_address, source_port))
+    connection.connect((destination_address, destination_port))
+    connection.send(request)
+    response = connection.recv(expected_size)
+print(base64.b64encode(response).decode("ascii"), flush=True)
+"""
+
 
 def load_topology_module():
     spec = importlib.util.spec_from_file_location("firewall_runtime", TOPOLOGY)
@@ -140,7 +180,7 @@ def stop_process(process, name, errors):
             errors.append(f"stop {name}: {error}")
 
 
-class TCPStateIntegrationTest(unittest.TestCase):
+class FirewallIntegrationTest(unittest.TestCase):
     topology = None
     net = None
     sniffer = None
@@ -368,11 +408,12 @@ class TCPStateIntegrationTest(unittest.TestCase):
         direction,
         internal_port,
         external_port,
-        flags,
+        flags=None,
         *,
         payload=b"",
         internal_ip=INTERNAL_IP,
         external_ip=EXTERNAL_IP,
+        transport=TCP,
     ):
         packet_id = self.packet_id
         self.packet_id += 1
@@ -381,17 +422,48 @@ class TCPStateIntegrationTest(unittest.TestCase):
         if direction == "inside":
             ethernet = Ether(src=inside["mac"], dst=inside["gateway_mac"])
             ipv4 = IP(src=internal_ip, dst=external_ip, ttl=64, id=packet_id)
-            tcp = TCP(sport=internal_port, dport=external_port, flags=flags)
+            source_port = internal_port
+            destination_port = external_port
         elif direction == "outside":
             ethernet = Ether(src=outside["mac"], dst=outside["gateway_mac"])
             ipv4 = IP(src=external_ip, dst=internal_ip, ttl=64, id=packet_id)
-            tcp = TCP(sport=external_port, dport=internal_port, flags=flags)
+            source_port = external_port
+            destination_port = internal_port
         else:
             raise ValueError(f"invalid direction: {direction}")
-        frame = ethernet / ipv4 / tcp
+
+        if transport is TCP:
+            if flags is None:
+                raise ValueError("TCP flags are required")
+            header = TCP(sport=source_port, dport=destination_port, flags=flags)
+        elif transport is UDP:
+            if flags is not None:
+                raise ValueError("UDP packets do not have TCP flags")
+            header = UDP(sport=source_port, dport=destination_port)
+        else:
+            raise ValueError(f"unsupported transport: {transport}")
+
+        frame = ethernet / ipv4 / header
         if payload:
             frame /= Raw(payload)
         return Ether(bytes(frame))
+
+    @staticmethod
+    def transport_layer(frame):
+        if frame.haslayer(TCP):
+            return TCP
+        if frame.haslayer(UDP):
+            return UDP
+        raise ValueError("frame has no supported transport header")
+
+    def udp_packet(self, direction, internal_port, external_port, **params):
+        return self.packet(
+            direction,
+            internal_port,
+            external_port,
+            transport=UDP,
+            **params,
+        )
 
     def send(self, direction, frame):
         host = self.net["h1" if direction == "inside" else "h3"]
@@ -456,10 +528,11 @@ class TCPStateIntegrationTest(unittest.TestCase):
                 self.packet_condition.wait(timeout=remaining)
 
         copies = self.ingress_copies(direction, frame)
+        protocol = self.transport_layer(frame).__name__
         self.assertEqual(
             len(copies),
             1,
-            f"{direction} TCP {policy}: expected one ingress packet, got {len(copies)}",
+            f"{direction} {protocol} {policy}: expected one ingress packet, got {len(copies)}",
         )
 
     def assert_forwarded(self, direction, frame, policy):
@@ -480,10 +553,12 @@ class TCPStateIntegrationTest(unittest.TestCase):
                 self.packet_condition.wait(timeout=remaining)
 
         copies = self.forwarded_copies(direction, frame)
+        transport = self.transport_layer(frame)
+        protocol = transport.__name__
         self.assertEqual(
             len(copies),
             1,
-            f"{direction} TCP {policy}: expected one forwarded packet, got {len(copies)}",
+            f"{direction} {protocol} {policy}: expected one forwarded packet, got {len(copies)}",
         )
 
         packet = copies[0]
@@ -498,10 +573,16 @@ class TCPStateIntegrationTest(unittest.TestCase):
         self.assertEqual(packet[IP].ttl, frame[IP].ttl - 1)
         header_length = packet[IP].ihl * 4
         self.assertEqual(checksum(bytes(packet[IP])[:header_length]), 0)
-        self.assertEqual(packet[TCP].sport, frame[TCP].sport)
-        self.assertEqual(packet[TCP].dport, frame[TCP].dport)
-        self.assertEqual(int(packet[TCP].flags), int(frame[TCP].flags))
-        self.assertEqual(bytes(packet[TCP].payload), bytes(frame[TCP].payload))
+        self.assertEqual(packet[transport].sport, frame[transport].sport)
+        self.assertEqual(packet[transport].dport, frame[transport].dport)
+        if transport is TCP:
+            self.assertEqual(int(packet[TCP].flags), int(frame[TCP].flags))
+        else:
+            self.assertEqual(packet[UDP].len, frame[UDP].len)
+            self.assertEqual(packet[UDP].chksum, frame[UDP].chksum)
+        self.assertEqual(
+            bytes(packet[transport].payload), bytes(frame[transport].payload)
+        )
 
     def assert_dropped(self, direction, frame, policy):
         self.send(direction, frame)
@@ -514,10 +595,11 @@ class TCPStateIntegrationTest(unittest.TestCase):
                     break
                 self.packet_condition.wait(timeout=remaining)
         copies = self.forwarded_copies(direction, frame)
+        protocol = self.transport_layer(frame).__name__
         self.assertEqual(
             copies,
             [],
-            f"{direction} TCP {policy}: expected drop, observed {len(copies)} forwarded packet(s)",
+            f"{direction} {protocol} {policy}: expected drop, observed {len(copies)} forwarded packet(s)",
         )
 
     def establish(
@@ -566,11 +648,17 @@ class TCPStateIntegrationTest(unittest.TestCase):
         )
 
     @staticmethod
-    def flow_index(internal_ip, external_ip, internal_port, external_port):
+    def flow_index(
+        internal_ip,
+        external_ip,
+        internal_port,
+        external_port,
+        protocol=socket.IPPROTO_TCP,
+    ):
         key = (
             ipaddress.IPv4Address(internal_ip).packed
             + ipaddress.IPv4Address(external_ip).packed
-            + struct.pack("!HHB", internal_port, external_port, socket.IPPROTO_TCP)
+            + struct.pack("!HHB", internal_port, external_port, protocol)
         )
         return zlib.crc32(key) % 1024
 
@@ -592,6 +680,7 @@ class TCPStateIntegrationTest(unittest.TestCase):
 
     def socket_payload_copies(
         self,
+        transport,
         interface,
         source_ip,
         destination_ip,
@@ -605,16 +694,17 @@ class TCPStateIntegrationTest(unittest.TestCase):
             if packet.sniffed_on == interface
             and packet.haslayer(Ether)
             and packet.haslayer(IP)
-            and packet.haslayer(TCP)
+            and packet.haslayer(transport)
             and packet[IP].src == source_ip
             and packet[IP].dst == destination_ip
-            and packet[TCP].sport == source_port
-            and packet[TCP].dport == destination_port
-            and bytes(packet[TCP].payload) == payload
+            and packet[transport].sport == source_port
+            and packet[transport].dport == destination_port
+            and bytes(packet[transport].payload) == payload
         ]
 
     def assert_socket_payload(
         self,
+        transport,
         direction,
         source_ip,
         destination_ip,
@@ -625,6 +715,7 @@ class TCPStateIntegrationTest(unittest.TestCase):
         ingress_interface = "s1-eth1" if direction == "inside" else "s1-eth3"
         egress_interface = "s1-eth3" if direction == "inside" else "s1-eth1"
         ingress = self.socket_payload_copies(
+            transport,
             ingress_interface,
             source_ip,
             destination_ip,
@@ -633,6 +724,7 @@ class TCPStateIntegrationTest(unittest.TestCase):
             payload,
         )
         egress = self.socket_payload_copies(
+            transport,
             egress_interface,
             source_ip,
             destination_ip,
@@ -640,15 +732,16 @@ class TCPStateIntegrationTest(unittest.TestCase):
             destination_port,
             payload,
         )
+        protocol = transport.__name__
         self.assertEqual(
             len(ingress),
             1,
-            f"{direction} TCP socket payload: expected one ingress packet, got {len(ingress)}",
+            f"{direction} {protocol} socket payload: expected one ingress packet, got {len(ingress)}",
         )
         self.assertEqual(
             len(egress),
             1,
-            f"{direction} TCP socket payload: expected one forwarded packet, got {len(egress)}",
+            f"{direction} {protocol} socket payload: expected one forwarded packet, got {len(egress)}",
         )
 
         source = self.topology.HOST_CONFIG["h1" if direction == "inside" else "h3"]
@@ -660,19 +753,28 @@ class TCPStateIntegrationTest(unittest.TestCase):
         self.assertEqual(egress[0][IP].ttl, ingress[0][IP].ttl - 1)
         header_length = egress[0][IP].ihl * 4
         self.assertEqual(checksum(bytes(egress[0][IP])[:header_length]), 0)
+        if transport is UDP:
+            self.assertEqual(egress[0][UDP].len, ingress[0][UDP].len)
+            self.assertEqual(egress[0][UDP].chksum, ingress[0][UDP].chksum)
 
-    def test_real_tcp_socket_exchange(self):
-        request = b"socket-request-token"
-        response = b"socket-response-token"
-        source_port = 32000
-        destination_port = 18080
+    def socket_exchange(
+        self,
+        transport,
+        server_script,
+        client_script,
+        source_port,
+        destination_port,
+        request,
+        response,
+    ):
+        protocol = transport.__name__
         inside_ip = self.topology.HOST_CONFIG["h1"]["ip"].split("/", 1)[0]
         outside_ip = self.topology.HOST_CONFIG["h3"]["ip"].split("/", 1)[0]
         server = self.net["h3"].popen(
             [
                 sys.executable,
                 "-c",
-                TCP_SERVER,
+                server_script,
                 outside_ip,
                 str(destination_port),
                 base64.b64encode(response).decode("ascii"),
@@ -688,17 +790,19 @@ class TCPStateIntegrationTest(unittest.TestCase):
         try:
             readable, _, _ = select.select([server.stdout], [], [], 2)
             if not readable:
-                self.fail("outside TCP server did not become ready")
+                self.fail(f"outside {protocol} server did not become ready")
             ready = server.stdout.readline().strip()
             if ready != "READY":
-                output = self.process_output(server, "outside TCP server")
-                self.fail(f"outside TCP server did not become ready: {ready}{output}")
+                output = self.process_output(server, f"outside {protocol} server")
+                self.fail(
+                    f"outside {protocol} server did not become ready: {ready}{output}"
+                )
 
             client = self.net["h1"].popen(
                 [
                     sys.executable,
                     "-c",
-                    TCP_CLIENT,
+                    client_script,
                     inside_ip,
                     str(source_port),
                     outside_ip,
@@ -711,27 +815,28 @@ class TCPStateIntegrationTest(unittest.TestCase):
                 text=True,
             )
             self.child_processes.append(client)
-            client_output = self.process_output(client, "inside TCP client")
-            server_output = self.process_output(server, "outside TCP server")
+            client_output = self.process_output(client, f"inside {protocol} client")
+            server_output = self.process_output(server, f"outside {protocol} server")
         finally:
-            stop_process(client, "inside TCP client", cleanup_errors)
-            stop_process(server, "outside TCP server", cleanup_errors)
+            stop_process(client, f"inside {protocol} client", cleanup_errors)
+            stop_process(server, f"outside {protocol} server", cleanup_errors)
         self.assertEqual(cleanup_errors, [])
         self.assertEqual(
             base64.b64decode(client_output.strip()),
             response,
-            "inside TCP client did not receive the response payload",
+            f"inside {protocol} client did not receive the response payload",
         )
         self.assertEqual(
             base64.b64decode(server_output.strip()),
             request,
-            "outside TCP server did not receive the request payload",
+            f"outside {protocol} server did not receive the request payload",
         )
 
         deadline = time.monotonic() + 1
         with self.packet_condition:
             while not (
                 self.socket_payload_copies(
+                    transport,
                     "s1-eth3",
                     inside_ip,
                     outside_ip,
@@ -740,6 +845,7 @@ class TCPStateIntegrationTest(unittest.TestCase):
                     request,
                 )
                 and self.socket_payload_copies(
+                    transport,
                     "s1-eth1",
                     outside_ip,
                     inside_ip,
@@ -757,6 +863,7 @@ class TCPStateIntegrationTest(unittest.TestCase):
                 self.packet_condition.wait(timeout=quiet_deadline - time.monotonic())
 
         self.assert_socket_payload(
+            transport,
             "inside",
             inside_ip,
             outside_ip,
@@ -765,12 +872,35 @@ class TCPStateIntegrationTest(unittest.TestCase):
             request,
         )
         self.assert_socket_payload(
+            transport,
             "outside",
             outside_ip,
             inside_ip,
             destination_port,
             source_port,
             response,
+        )
+
+    def test_real_tcp_socket_exchange(self):
+        self.socket_exchange(
+            TCP,
+            TCP_SERVER,
+            TCP_CLIENT,
+            32000,
+            18080,
+            b"tcp-socket-request-token",
+            b"tcp-socket-response-token",
+        )
+
+    def test_real_udp_socket_exchange(self):
+        self.socket_exchange(
+            UDP,
+            UDP_SERVER,
+            UDP_CLIENT,
+            33000,
+            9000,
+            b"udp-socket-request-token",
+            b"udp-socket-response-token",
         )
 
     def test_tcp_state_machine_and_collision_safety(self):
@@ -961,10 +1091,213 @@ class TCPStateIntegrationTest(unittest.TestCase):
             "collision flow A admits matching return traffic",
         )
 
+    def test_udp_pseudo_sessions_and_collision_safety(self):
+        self.assert_dropped(
+            "outside",
+            self.udp_packet("outside", 43000, 9000, payload=b"unsolicited-udp-token"),
+            "unsolicited reverse datagram",
+        )
+
+        self.assert_dropped(
+            "inside",
+            self.udp_packet("inside", 43001, 9001, payload=b"udp-acl-miss-token"),
+            "ACL miss for destination port 9001",
+        )
+        self.assert_dropped(
+            "outside",
+            self.udp_packet("outside", 43001, 9001, payload=b"udp-no-state-token"),
+            "return traffic after ACL miss",
+        )
+        self.establish(43002, 9001)
+        self.assert_forwarded(
+            "inside",
+            self.packet("inside", 43002, 9001, "R"),
+            "TCP protocol rule permits the same destination port",
+        )
+
+        tcp_port = 22000
+        udp_port = 39874
+        tcp_index = self.flow_index(INTERNAL_IP, EXTERNAL_IP, tcp_port, 443)
+        udp_index = self.flow_index(
+            INTERNAL_IP,
+            EXTERNAL_IP,
+            udp_port,
+            9000,
+            socket.IPPROTO_UDP,
+        )
+        self.assertEqual(tcp_index, udp_index)
+        self.establish(tcp_port, 443)
+        self.assert_dropped(
+            "outside",
+            self.udp_packet(
+                "outside", udp_port, 9000, payload=b"cross-protocol-collision"
+            ),
+            f"UDP cannot inherit colliding TCP slot {udp_index}",
+        )
+        self.assert_forwarded(
+            "outside",
+            self.packet("outside", tcp_port, 443, "A"),
+            "cross-protocol collision leaves TCP state intact",
+        )
+        self.assert_forwarded(
+            "inside",
+            self.packet("inside", tcp_port, 443, "R"),
+            "cross-protocol collision probe cleanup RST",
+        )
+
+        internal_port = 42010
+        external_port = 9000
+        self.assert_forwarded(
+            "inside",
+            self.udp_packet(
+                "inside",
+                internal_port,
+                external_port,
+                payload=b"udp-request-token",
+            ),
+            "allowed request creates pseudo-session",
+        )
+        self.assert_forwarded(
+            "outside",
+            self.udp_packet(
+                "outside",
+                internal_port,
+                external_port,
+                payload=b"udp-response-token",
+            ),
+            "matching immediate response",
+        )
+        wrong_tuple_probes = (
+            (
+                self.udp_packet(
+                    "outside",
+                    internal_port,
+                    external_port + 1,
+                    payload=b"udp-wrong-source-port",
+                ),
+                "wrong external source port",
+            ),
+            (
+                self.udp_packet(
+                    "outside",
+                    internal_port + 1,
+                    external_port,
+                    payload=b"udp-wrong-destination-port",
+                ),
+                "wrong internal destination port",
+            ),
+            (
+                self.udp_packet(
+                    "outside",
+                    internal_port,
+                    external_port,
+                    external_ip="10.0.3.104",
+                    payload=b"udp-wrong-source-address",
+                ),
+                "wrong external source address",
+            ),
+        )
+        for probe_number, (probe, policy) in enumerate(wrong_tuple_probes, 1):
+            self.assert_dropped("outside", probe, policy)
+            self.assert_forwarded(
+                "outside",
+                self.udp_packet(
+                    "outside",
+                    internal_port,
+                    external_port,
+                    payload=f"udp-state-intact-{probe_number}".encode(),
+                ),
+                f"valid tuple remains after {policy}",
+            )
+
+        time.sleep(1.25)
+        self.assert_forwarded(
+            "inside",
+            self.udp_packet(
+                "inside",
+                internal_port,
+                external_port,
+                payload=b"udp-refresh-token",
+            ),
+            "outbound datagram refreshes pseudo-session",
+        )
+        time.sleep(1.0)
+        self.assert_forwarded(
+            "outside",
+            self.udp_packet(
+                "outside",
+                internal_port,
+                external_port,
+                payload=b"udp-after-refresh-token",
+            ),
+            "response survives beyond the original timeout",
+        )
+        time.sleep(2.25)
+        self.assert_dropped(
+            "outside",
+            self.udp_packet(
+                "outside",
+                internal_port,
+                external_port,
+                payload=b"udp-expired-token",
+            ),
+            "response after pseudo-session timeout",
+        )
+        self.assert_forwarded(
+            "inside",
+            self.udp_packet(
+                "inside",
+                internal_port,
+                external_port,
+                payload=b"udp-recreate-token",
+            ),
+            "outbound datagram recreates expired pseudo-session",
+        )
+
+        collision_a = 20238
+        collision_b = 20992
+        index_a = self.flow_index(
+            INTERNAL_IP,
+            EXTERNAL_IP,
+            collision_a,
+            9000,
+            socket.IPPROTO_UDP,
+        )
+        index_b = self.flow_index(
+            INTERNAL_IP,
+            EXTERNAL_IP,
+            collision_b,
+            9000,
+            socket.IPPROTO_UDP,
+        )
+        self.assertEqual(index_a, index_b)
+        self.assertNotEqual(collision_a, collision_b)
+        self.assert_forwarded(
+            "inside",
+            self.udp_packet(
+                "inside", collision_a, 9000, payload=b"udp-collision-a-request"
+            ),
+            f"UDP collision flow A creates slot {index_a}",
+        )
+        self.assert_dropped(
+            "outside",
+            self.udp_packet(
+                "outside", collision_b, 9000, payload=b"udp-collision-b-response"
+            ),
+            f"UDP collision flow B cannot inherit slot {index_b}",
+        )
+        self.assert_forwarded(
+            "outside",
+            self.udp_packet(
+                "outside", collision_a, 9000, payload=b"udp-collision-a-response"
+            ),
+            "UDP collision probe leaves flow A intact",
+        )
+
 
 def stop_on_signal(signum, _frame):
     try:
-        TCPStateIntegrationTest.cleanup_runtime()
+        FirewallIntegrationTest.cleanup_runtime()
     finally:
         raise SystemExit(128 + signum)
 

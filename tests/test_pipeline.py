@@ -269,7 +269,7 @@ class PipelineArtifactsTest(unittest.TestCase):
         ]
         self.assertEqual(len(stateful_actions), 1)
         action = stateful_actions[0]
-        self.assertEqual(action["name"], "MyIngress.process_tcp_state")
+        self.assertEqual(action["name"], "MyIngress.process_flow_state")
 
         reads = [
             primitive
@@ -308,13 +308,33 @@ class PipelineArtifactsTest(unittest.TestCase):
         self.assertGreater(operations["_jump"], 0)
         self.assertGreater(operations["assign"], 0)
 
-        state_values = {
-            primitive["parameters"][2]["value"]
+        state_writes = [
+            primitive
             for primitive in writes
             if primitive["parameters"][0]["value"] == "MyIngress.flow_state"
-            and primitive["parameters"][2]["type"] == "hexstr"
+        ]
+        state_values = {
+            primitive["parameters"][2]["value"]
+            for primitive in state_writes
+            if primitive["parameters"][2]["type"] == "hexstr"
         }
-        self.assertEqual(state_values, {"0x00", "0x01", "0x02", "0x03"})
+        indirect_state_fields = {
+            tuple(primitive["parameters"][2]["value"])
+            for primitive in state_writes
+            if primitive["parameters"][2]["type"] == "field"
+        }
+        self.assertEqual(len(indirect_state_fields), 1)
+        state_values.update(
+            primitive["parameters"][1]["value"]
+            for primitive in action["primitives"]
+            if primitive["op"] == "assign"
+            and tuple(primitive["parameters"][0].get("value", ()))
+            in indirect_state_fields
+            and primitive["parameters"][1]["type"] == "hexstr"
+        )
+        self.assertEqual(
+            state_values, {"0x00", "0x01", "0x02", "0x03", "0x04"}
+        )
         self.assertTrue(
             any(
                 primitive["parameters"][0]["value"]
