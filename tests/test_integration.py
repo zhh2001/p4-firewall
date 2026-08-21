@@ -19,7 +19,7 @@ from pathlib import Path
 
 from mininet.log import setLogLevel
 from mininet.net import Mininet
-from scapy.all import AsyncSniffer, Ether, IP, Raw, TCP, UDP
+from scapy.all import AsyncSniffer, Ether, IP, IPOption_NOP, Raw, TCP, UDP
 from scapy.layers.inet import checksum
 
 
@@ -30,8 +30,30 @@ P4INFO = ROOT / "build" / "firewall.p4info.txtpb"
 BMV2_JSON = ROOT / "build" / "firewall.json"
 
 INTERNAL_IP = "10.0.1.101"
+INSIDE_PEER_IP = "10.0.2.102"
 EXTERNAL_IP = "10.0.3.103"
 OBSERVATION_WINDOW = 0.2
+
+PACKET_PATHS = {
+    "inside": {
+        "source_host": "h1",
+        "destination_host": "h3",
+        "ingress_interface": "s1-eth1",
+        "egress_interface": "s1-eth3",
+    },
+    "outside": {
+        "source_host": "h3",
+        "destination_host": "h1",
+        "ingress_interface": "s1-eth3",
+        "egress_interface": "s1-eth1",
+    },
+    "inside-to-inside": {
+        "source_host": "h1",
+        "destination_host": "h2",
+        "ingress_interface": "s1-eth1",
+        "egress_interface": "s1-eth2",
+    },
+}
 
 SEND_FRAME = """
 import base64
@@ -243,7 +265,7 @@ class FirewallIntegrationTest(unittest.TestCase):
 
         ready = threading.Event()
         cls.sniffer = AsyncSniffer(
-            iface=["s1-eth1", "s1-eth3"],
+            iface=["s1-eth1", "s1-eth2", "s1-eth3"],
             store=False,
             prn=cls.record_packet,
             started_callback=ready.set,
@@ -392,6 +414,24 @@ class FirewallIntegrationTest(unittest.TestCase):
         if "installed pipeline and verified 9 table entries" not in output:
             raise RuntimeError(f"controller did not verify configuration:\n{output}")
 
+        verify = subprocess.run(
+            [*command, "-verify-only"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if verify.returncode != 0:
+            raise RuntimeError(
+                f"controller verification failed:\n{verify.stdout}{verify.stderr}"
+            )
+        if verify.stdout != "verified pipeline and 9 table entries\n" or verify.stderr:
+            raise RuntimeError(
+                "controller verification returned unexpected output:\n"
+                f"{verify.stdout}{verify.stderr}"
+            )
+
     @classmethod
     def record_packet(cls, packet):
         with cls.packet_condition:
@@ -403,47 +443,80 @@ class FirewallIntegrationTest(unittest.TestCase):
             self.packets.clear()
         self.packet_id = 1000
 
+    @staticmethod
+    def packet_path(direction):
+        try:
+            return PACKET_PATHS[direction]
+        except KeyError as error:
+            raise ValueError(f"invalid direction: {direction}") from error
+
     def packet(
         self,
         direction,
-        internal_port,
-        external_port,
+        internal_port=None,
+        external_port=None,
         flags=None,
         *,
         payload=b"",
         internal_ip=INTERNAL_IP,
+        inside_peer_ip=INSIDE_PEER_IP,
         external_ip=EXTERNAL_IP,
         transport=TCP,
+        ip_protocol=None,
     ):
         packet_id = self.packet_id
         self.packet_id += 1
-        inside = self.topology.HOST_CONFIG["h1"]
-        outside = self.topology.HOST_CONFIG["h3"]
+        path = self.packet_path(direction)
+        source = self.topology.HOST_CONFIG[path["source_host"]]
+        ethernet = Ether(src=source["mac"], dst=source["gateway_mac"])
         if direction == "inside":
-            ethernet = Ether(src=inside["mac"], dst=inside["gateway_mac"])
-            ipv4 = IP(src=internal_ip, dst=external_ip, ttl=64, id=packet_id)
+            source_ip = internal_ip
+            destination_ip = external_ip
             source_port = internal_port
             destination_port = external_port
         elif direction == "outside":
-            ethernet = Ether(src=outside["mac"], dst=outside["gateway_mac"])
-            ipv4 = IP(src=external_ip, dst=internal_ip, ttl=64, id=packet_id)
+            source_ip = external_ip
+            destination_ip = internal_ip
             source_port = external_port
             destination_port = internal_port
         else:
-            raise ValueError(f"invalid direction: {direction}")
+            source_ip = internal_ip
+            destination_ip = inside_peer_ip
+            source_port = internal_port
+            destination_port = external_port
 
         if transport is TCP:
             if flags is None:
                 raise ValueError("TCP flags are required")
             header = TCP(sport=source_port, dport=destination_port, flags=flags)
+            protocol = socket.IPPROTO_TCP
         elif transport is UDP:
             if flags is not None:
                 raise ValueError("UDP packets do not have TCP flags")
             header = UDP(sport=source_port, dport=destination_port)
+            protocol = socket.IPPROTO_UDP
+        elif transport is None:
+            if flags is not None:
+                raise ValueError("packets without TCP cannot have TCP flags")
+            if ip_protocol is None:
+                raise ValueError("IPv4 protocol is required without a transport header")
+            header = None
+            protocol = ip_protocol
         else:
             raise ValueError(f"unsupported transport: {transport}")
 
-        frame = ethernet / ipv4 / header
+        if ip_protocol is not None and ip_protocol != protocol:
+            raise ValueError("IPv4 protocol does not match the transport header")
+        ipv4 = IP(
+            src=source_ip,
+            dst=destination_ip,
+            ttl=64,
+            id=packet_id,
+            proto=protocol,
+        )
+        frame = ethernet / ipv4
+        if header is not None:
+            frame /= header
         if payload:
             frame /= Raw(payload)
         return Ether(bytes(frame))
@@ -456,6 +529,14 @@ class FirewallIntegrationTest(unittest.TestCase):
             return UDP
         raise ValueError("frame has no supported transport header")
 
+    @staticmethod
+    def protocol_name(frame):
+        if frame.haslayer(TCP):
+            return "TCP"
+        if frame.haslayer(UDP):
+            return "UDP"
+        return f"IPv4 protocol {frame[IP].proto}"
+
     def udp_packet(self, direction, internal_port, external_port, **params):
         return self.packet(
             direction,
@@ -465,8 +546,16 @@ class FirewallIntegrationTest(unittest.TestCase):
             **params,
         )
 
+    @staticmethod
+    def with_ipv4_fields(frame, **fields):
+        for name, value in fields.items():
+            setattr(frame[IP], name, value)
+        frame[IP].chksum = None
+        return Ether(bytes(frame))
+
     def send(self, direction, frame):
-        host = self.net["h1" if direction == "inside" else "h3"]
+        path = self.packet_path(direction)
+        host = self.net[path["source_host"]]
         encoded = base64.b64encode(bytes(frame)).decode("ascii")
         process = host.popen(
             [sys.executable, "-c", SEND_FRAME, encoded, host.defaultIntf().name],
@@ -488,8 +577,9 @@ class FirewallIntegrationTest(unittest.TestCase):
         )
 
     def forwarded_copies(self, direction, frame):
-        config = self.topology.HOST_CONFIG["h3" if direction == "inside" else "h1"]
-        interface = "s1-eth3" if direction == "inside" else "s1-eth1"
+        path = self.packet_path(direction)
+        config = self.topology.HOST_CONFIG[path["destination_host"]]
+        interface = path["egress_interface"]
         packet_id = frame[IP].id
         return [
             packet
@@ -503,9 +593,25 @@ class FirewallIntegrationTest(unittest.TestCase):
             and packet[IP].dst == frame[IP].dst
         ]
 
+    def egress_copies(self, direction, frame):
+        copies = [
+            packet
+            for packet in self.packets
+            if packet.haslayer(Ether)
+            and packet.haslayer(IP)
+            and packet[IP].id == frame[IP].id
+            and packet[IP].src == frame[IP].src
+            and packet[IP].dst == frame[IP].dst
+        ]
+        ingress = self.ingress_copies(direction, frame)
+        if not ingress:
+            return copies
+        return [packet for packet in copies if packet is not ingress[0]]
+
     def ingress_copies(self, direction, frame):
-        config = self.topology.HOST_CONFIG["h1" if direction == "inside" else "h3"]
-        interface = "s1-eth1" if direction == "inside" else "s1-eth3"
+        path = self.packet_path(direction)
+        config = self.topology.HOST_CONFIG[path["source_host"]]
+        interface = path["ingress_interface"]
         return [
             packet
             for packet in self.packets
@@ -528,7 +634,7 @@ class FirewallIntegrationTest(unittest.TestCase):
                 self.packet_condition.wait(timeout=remaining)
 
         copies = self.ingress_copies(direction, frame)
-        protocol = self.transport_layer(frame).__name__
+        protocol = self.protocol_name(frame)
         self.assertEqual(
             len(copies),
             1,
@@ -546,15 +652,21 @@ class FirewallIntegrationTest(unittest.TestCase):
                     break
                 self.packet_condition.wait(timeout=remaining)
             quiet_deadline = time.monotonic() + OBSERVATION_WINDOW
-            while len(self.forwarded_copies(direction, frame)) <= 1:
+            while len(self.egress_copies(direction, frame)) <= 1:
                 remaining = quiet_deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self.packet_condition.wait(timeout=remaining)
 
         copies = self.forwarded_copies(direction, frame)
+        egress_copies = self.egress_copies(direction, frame)
         transport = self.transport_layer(frame)
-        protocol = transport.__name__
+        protocol = self.protocol_name(frame)
+        self.assertEqual(
+            len(egress_copies),
+            1,
+            f"{direction} {protocol} {policy}: expected one total egress packet, got {len(egress_copies)}",
+        )
         self.assertEqual(
             len(copies),
             1,
@@ -562,10 +674,9 @@ class FirewallIntegrationTest(unittest.TestCase):
         )
 
         packet = copies[0]
-        destination = self.topology.HOST_CONFIG["h3" if direction == "inside" else "h1"]
-        self.assertEqual(
-            packet.sniffed_on, "s1-eth3" if direction == "inside" else "s1-eth1"
-        )
+        path = self.packet_path(direction)
+        destination = self.topology.HOST_CONFIG[path["destination_host"]]
+        self.assertEqual(packet.sniffed_on, path["egress_interface"])
         self.assertEqual(packet[Ether].src.lower(), destination["gateway_mac"])
         self.assertEqual(packet[Ether].dst.lower(), destination["mac"])
         self.assertEqual(packet[IP].src, frame[IP].src)
@@ -589,17 +700,68 @@ class FirewallIntegrationTest(unittest.TestCase):
         self.wait_for_ingress(direction, frame, policy)
         deadline = time.monotonic() + OBSERVATION_WINDOW
         with self.packet_condition:
-            while not self.forwarded_copies(direction, frame):
+            while not self.egress_copies(direction, frame):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self.packet_condition.wait(timeout=remaining)
-        copies = self.forwarded_copies(direction, frame)
-        protocol = self.transport_layer(frame).__name__
+        copies = self.egress_copies(direction, frame)
+        protocol = self.protocol_name(frame)
         self.assertEqual(
             copies,
             [],
             f"{direction} {protocol} {policy}: expected drop, observed {len(copies)} forwarded packet(s)",
+        )
+
+    def ethernet_payload_copies(self, interface, ether_type, payload):
+        return [
+            packet
+            for packet in self.packets
+            if packet.sniffed_on == interface
+            and packet.haslayer(Ether)
+            and packet[Ether].type == ether_type
+            and payload in bytes(packet[Ether].payload)
+        ]
+
+    def assert_non_ipv4_dropped(self, frame, payload):
+        self.send("inside", frame)
+        deadline = time.monotonic() + 1
+        with self.packet_condition:
+            while not self.ethernet_payload_copies(
+                "s1-eth1", frame[Ether].type, payload
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.packet_condition.wait(timeout=remaining)
+
+            quiet_deadline = time.monotonic() + OBSERVATION_WINDOW
+            while not any(
+                self.ethernet_payload_copies(interface, frame[Ether].type, payload)
+                for interface in ("s1-eth2", "s1-eth3")
+            ):
+                remaining = quiet_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.packet_condition.wait(timeout=remaining)
+
+        ingress = self.ethernet_payload_copies("s1-eth1", frame[Ether].type, payload)
+        forwarded = [
+            packet
+            for interface in ("s1-eth2", "s1-eth3")
+            for packet in self.ethernet_payload_copies(
+                interface, frame[Ether].type, payload
+            )
+        ]
+        self.assertEqual(
+            len(ingress),
+            1,
+            f"non-IPv4 Ethernet: expected one ingress frame, got {len(ingress)}",
+        )
+        self.assertEqual(
+            forwarded,
+            [],
+            "non-IPv4 Ethernet: expected drop, observed forwarded frame",
         )
 
     def establish(
@@ -880,6 +1042,148 @@ class FirewallIntegrationTest(unittest.TestCase):
             source_port,
             response,
         )
+
+    def test_inside_to_inside_and_acl_boundaries(self):
+        self.assert_forwarded(
+            "inside-to-inside",
+            self.packet(
+                "inside-to-inside",
+                44000,
+                8081,
+                "S",
+                payload=b"inside-to-inside-token",
+            ),
+            "default inside-zone forwarding",
+        )
+
+        source_near_miss = "10.0.2.101"
+        self.assert_forwarded(
+            "inside",
+            self.packet(
+                "inside",
+                44010,
+                8081,
+                "S",
+                internal_ip=source_near_miss,
+            ),
+            "explicit deny source-prefix near miss",
+        )
+        self.assert_forwarded(
+            "inside",
+            self.packet(
+                "inside",
+                44010,
+                8081,
+                "R",
+                internal_ip=source_near_miss,
+            ),
+            "source-prefix probe cleanup RST",
+        )
+
+    def test_ipv4_fail_closed_validation(self):
+        bad_checksum = self.udp_packet(
+            "inside", 45000, 9000, payload=b"bad-checksum-token"
+        )
+        bad_checksum[IP].chksum ^= 1
+        bad_checksum = Ether(bytes(bad_checksum))
+
+        tcp_data_offset = self.packet("inside", 45001, 80, "S")
+        tcp_data_offset[TCP].dataofs = 4
+        tcp_data_offset = Ether(bytes(tcp_data_offset))
+
+        tcp_reserved = self.packet("inside", 45002, 80, "S")
+        tcp_reserved[TCP].reserved = 1
+        tcp_reserved = Ether(bytes(tcp_reserved))
+
+        udp_short = self.udp_packet("inside", 45003, 9000)
+        udp_short[UDP].len = 7
+        udp_short = Ether(bytes(udp_short))
+
+        udp_mismatch = self.udp_packet("inside", 45004, 9000)
+        udp_mismatch[UDP].len = 9
+        udp_mismatch = Ether(bytes(udp_mismatch))
+
+        non_first_fragment = self.packet(
+            "inside",
+            transport=None,
+            ip_protocol=socket.IPPROTO_UDP,
+            payload=b"fragment",
+        )
+        non_first_fragment = self.with_ipv4_fields(non_first_fragment, frag=1)
+
+        cases = (
+            (bad_checksum, "invalid IPv4 checksum"),
+            (
+                self.with_ipv4_fields(self.udp_packet("inside", 45005, 9000), ttl=1),
+                "TTL exhaustion",
+            ),
+            (
+                self.with_ipv4_fields(
+                    self.udp_packet("inside", 45006, 9000), version=5
+                ),
+                "unsupported IPv4 version",
+            ),
+            (
+                self.with_ipv4_fields(
+                    self.udp_packet("inside", 45007, 9000),
+                    options=[IPOption_NOP()],
+                    ihl=None,
+                    len=None,
+                ),
+                "IPv4 options",
+            ),
+            (
+                self.with_ipv4_fields(
+                    self.udp_packet("inside", 45008, 9000), flags="MF", frag=0
+                ),
+                "first fragment with MF set",
+            ),
+            (non_first_fragment, "non-first fragment offset"),
+            (
+                self.with_ipv4_fields(self.udp_packet("inside", 45009, 9000), len=19),
+                "IPv4 total length below header size",
+            ),
+            (
+                self.with_ipv4_fields(self.udp_packet("inside", 45010, 9000), len=200),
+                "IPv4 total length exceeds packet size",
+            ),
+            (tcp_data_offset, "TCP data offset below five words"),
+            (tcp_reserved, "nonzero TCP reserved bits"),
+            (udp_short, "UDP length below header size"),
+            (udp_mismatch, "UDP length does not match IPv4 payload"),
+            (
+                self.packet(
+                    "inside",
+                    transport=None,
+                    ip_protocol=253,
+                    payload=b"unsupported-protocol-token",
+                ),
+                "unsupported IPv4 protocol",
+            ),
+            (
+                self.udp_packet(
+                    "inside",
+                    45011,
+                    9000,
+                    external_ip="192.0.2.1",
+                    payload=b"route-miss-token",
+                ),
+                "IPv4 route miss",
+            ),
+        )
+        for frame, policy in cases:
+            with self.subTest(policy=policy):
+                self.assert_dropped("inside", frame, policy)
+
+    def test_non_ipv4_is_dropped(self):
+        source = self.topology.HOST_CONFIG["h1"]
+        payload = b"unsupported-ethernet-token"
+        frame = Ether(
+            src=source["mac"],
+            dst=source["gateway_mac"],
+            type=0x88B5,
+        ) / Raw(payload)
+        self.assert_non_ipv4_dropped(Ether(bytes(frame)), payload)
 
     def test_real_tcp_socket_exchange(self):
         self.socket_exchange(
