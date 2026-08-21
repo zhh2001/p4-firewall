@@ -1,6 +1,10 @@
 """Deterministic three-host topology for the P4 firewall."""
 
-from mininet.node import Host
+import os
+import subprocess
+from pathlib import Path
+
+from mininet.node import Host, Switch
 from mininet.topo import Topo
 
 
@@ -36,6 +40,147 @@ HOST_CONFIG = {
         "switch_port": 3,
     },
 }
+
+
+class P4RuntimeSwitch(Switch):
+    """Mininet switch backed by one owned simple_switch_grpc process."""
+
+    stop_timeout = 2
+
+    def __init__(
+        self,
+        name,
+        *,
+        executable,
+        runtime_dir,
+        device_id=DEVICE_ID,
+        grpc_port=P4RUNTIME_PORT,
+        thrift_port=THRIFT_PORT,
+        **params,
+    ):
+        if not isinstance(name, str) or not name or Path(name).name != name:
+            raise ValueError(f"invalid switch name: {name!r}")
+        self.executable = self._executable_path(executable)
+        self.runtime_dir = self._runtime_path(runtime_dir)
+        self.device_id = self._integer("device_id", device_id, 1, 2**64 - 1)
+        self.grpc_port = self._integer("grpc_port", grpc_port, 1, 65535)
+        self.thrift_port = self._integer("thrift_port", thrift_port, 1, 65535)
+        if self.grpc_port == self.thrift_port:
+            raise ValueError("grpc_port and thrift_port must differ")
+
+        self.notifications_path = self.runtime_dir / f"{name}-notifications.ipc"
+        self.log_path = self.runtime_dir / f"{name}.log"
+        self._process = None
+        self._log = None
+        super().__init__(name, **params)
+
+    @staticmethod
+    def _executable_path(value):
+        try:
+            path = Path(value).expanduser().resolve(strict=True)
+        except (OSError, TypeError) as error:
+            raise ValueError(
+                f"invalid simple_switch_grpc executable: {value!r}"
+            ) from error
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"simple_switch_grpc executable is not executable: {path}")
+        return path
+
+    @staticmethod
+    def _runtime_path(value):
+        try:
+            path = Path(value).expanduser().resolve(strict=True)
+        except (OSError, TypeError) as error:
+            raise ValueError(f"invalid runtime directory: {value!r}") from error
+        if not path.is_dir():
+            raise ValueError(f"runtime directory is not a directory: {path}")
+        if not os.access(path, os.W_OK | os.X_OK):
+            raise ValueError(f"runtime directory is not writable: {path}")
+        return path
+
+    @staticmethod
+    def _integer(name, value, minimum, maximum):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer")
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{name} must be in [{minimum}, {maximum}]")
+        return value
+
+    def _interfaces(self):
+        interfaces = []
+        for port, interface in self.intfs.items():
+            if port == 0:
+                continue
+            if isinstance(port, bool) or not isinstance(port, int):
+                raise ValueError(f"invalid switch port: {port!r}")
+            if not 1 <= port < 511:
+                raise ValueError(f"switch port must be in [1, 510]: {port}")
+            if not interface.name:
+                raise ValueError(f"switch port {port} has no interface name")
+            interfaces.append((port, interface.name))
+        if not interfaces:
+            raise RuntimeError(f"{self.name} has no data-plane interfaces")
+        interfaces.sort()
+        return interfaces
+
+    def start(self, controllers):
+        del controllers
+        if self._process is not None:
+            raise RuntimeError(f"{self.name} is already started")
+
+        command = [
+            str(self.executable),
+            "--no-p4",
+            "--device-id",
+            str(self.device_id),
+            "--thrift-port",
+            str(self.thrift_port),
+            "--notifications-addr",
+            f"ipc://{self.notifications_path}",
+            "--log-console",
+            "--log-level",
+            "info",
+        ]
+        for port, interface in self._interfaces():
+            command.extend(("-i", f"{port}@{interface}"))
+        command.extend(
+            ("--", "--grpc-server-addr", f"127.0.0.1:{self.grpc_port}")
+        )
+
+        self._log = self.log_path.open("ab", buffering=0)
+        try:
+            self._process = self.popen(
+                command,
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception:
+            self._log.close()
+            self._log = None
+            raise
+
+    def stop(self, deleteIntfs=True):
+        process = self._process
+        try:
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=self.stop_timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=self.stop_timeout)
+            self._process = None
+        finally:
+            if self._log is not None:
+                self._log.close()
+                self._log = None
+            super().stop(deleteIntfs=deleteIntfs)
 
 
 class FirewallHost(Host):

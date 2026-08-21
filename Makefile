@@ -1,6 +1,7 @@
 P4C ?= p4c-bm2-ss
 PYTHON ?= python3
 GO ?= go
+SUDO ?= sudo
 
 BUILD_DIR := build
 P4_SOURCE := p4/firewall.p4
@@ -8,8 +9,9 @@ P4_JSON := $(BUILD_DIR)/firewall.json
 P4INFO := $(BUILD_DIR)/firewall.p4info.txtpb
 CONTROLLER := $(BUILD_DIR)/firewall-controller
 CONTROLLER_SOURCES := $(wildcard controller/*.go)
+PYTHON_UNIT_TESTS := tests.test_pipeline tests.test_controller
 
-.PHONY: all build test clean
+.PHONY: all build test test-unit test-integration clean
 
 all: build
 
@@ -25,11 +27,16 @@ $(CONTROLLER): $(CONTROLLER_SOURCES) go.mod go.sum
 	@mkdir -p $(BUILD_DIR)
 	$(GO) build -o $(CONTROLLER) ./controller
 
-test: build
+test: test-unit test-integration
+
+test-unit: build
 	$(GO) test ./...
 	$(GO) vet ./...
 	$(PYTHON) -m compileall -q mininet tests
-	$(PYTHON) -m unittest discover -s tests -p 'test_*.py' -v
+	$(PYTHON) -m unittest $(PYTHON_UNIT_TESTS) -v
+
+test-integration: build
+	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tests/test_tcp_integration.py -v
 
 clean:
 	rm -rf -- $(BUILD_DIR)

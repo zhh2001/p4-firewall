@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 
@@ -8,6 +10,16 @@ ROOT = Path(__file__).resolve().parents[1]
 P4INFO = ROOT / "build" / "firewall.p4info.txtpb"
 BMV2_JSON = ROOT / "build" / "firewall.json"
 TOPOLOGY = ROOT / "mininet" / "topology.py"
+
+FLOW_REGISTERS = {
+    "MyIngress.flow_internal_ip": (1024, 32),
+    "MyIngress.flow_external_ip": (1024, 32),
+    "MyIngress.flow_internal_port": (1024, 16),
+    "MyIngress.flow_external_port": (1024, 16),
+    "MyIngress.flow_protocol": (1024, 8),
+    "MyIngress.flow_state": (1024, 3),
+    "MyIngress.flow_last_seen": (1024, 48),
+}
 
 
 def load_topology_module():
@@ -62,6 +74,24 @@ class PipelineArtifactsTest(unittest.TestCase):
                 self.assertIn(value, self.p4info)
 
         self.assertEqual(self.p4info.count("match_type: TERNARY"), 7)
+
+    def test_p4info_exposes_flow_registers(self):
+        pattern = re.compile(
+            r"registers \{\s+"
+            r"preamble \{.*?name: \"([^\"]+)\".*?\}\s+"
+            r"type_spec \{\s+bitstring \{\s+bit \{\s+"
+            r"bitwidth: (\d+)\s+\}\s+\}\s+\}\s+"
+            r"size: (\d+)\s+\}",
+            re.DOTALL,
+        )
+        matches = pattern.findall(self.p4info)
+        registers = {
+            name: (int(size), int(bitwidth))
+            for name, bitwidth, size in matches
+        }
+
+        self.assertEqual(len(matches), len(FLOW_REGISTERS))
+        self.assertEqual(registers, FLOW_REGISTERS)
 
     def test_bmv2_json_contains_expected_parser_paths(self):
         states = {
@@ -142,6 +172,161 @@ class PipelineArtifactsTest(unittest.TestCase):
                     {"type": "hexstr", "value": decision},
                 ],
             )
+
+    def test_bmv2_json_contains_flow_registers_and_canonical_crc32(self):
+        registers = {
+            register["name"]: (register["size"], register["bitwidth"])
+            for register in self.bmv2["register_arrays"]
+        }
+        self.assertEqual(registers, FLOW_REGISTERS)
+
+        calculations = [
+            calculation
+            for calculation in self.bmv2["calculations"]
+            if calculation["algo"] == "crc32"
+        ]
+        self.assertEqual(len(calculations), 1)
+        calculation = calculations[0]
+        inputs = calculation["input"]
+        self.assertTrue(all(item["type"] == "field" for item in inputs))
+
+        instance_types = {
+            header["name"]: header["header_type"]
+            for header in self.bmv2["headers"]
+        }
+        field_widths = {
+            header_type["name"]: {
+                field_name: bitwidth
+                for field_name, bitwidth, _ in header_type["fields"]
+            }
+            for header_type in self.bmv2["header_types"]
+        }
+        input_widths = [
+            field_widths[instance_types[instance]][field]
+            for instance, field in (item["value"] for item in inputs)
+        ]
+        self.assertEqual(input_widths, [32, 32, 16, 16, 8])
+
+        hash_actions = []
+        for action in self.bmv2["actions"]:
+            hashes = [
+                primitive
+                for primitive in action.get("primitives", [])
+                if primitive["op"] == "modify_field_with_hash_based_offset"
+                and any(
+                    parameter.get("type") == "calculation"
+                    and parameter.get("value") == calculation["name"]
+                    for parameter in primitive["parameters"]
+                )
+            ]
+            if hashes:
+                hash_actions.append((action, hashes))
+
+        self.assertEqual(len(hash_actions), 1)
+        hash_action, hash_primitives = hash_actions[0]
+        self.assertEqual(len(hash_primitives), 1)
+        self.assertEqual(
+            hash_primitives[0]["parameters"],
+            [
+                {
+                    "type": "field",
+                    "value": ["scalars", "metadata_t.flow_index"],
+                },
+                {"type": "hexstr", "value": "0x00000000"},
+                {"type": "calculation", "value": calculation["name"]},
+                {"type": "hexstr", "value": "0x00000400"},
+            ],
+        )
+
+        input_fields = [tuple(item["value"]) for item in inputs]
+        assignments = {
+            tuple(primitive["parameters"][0]["value"]): primitive["parameters"][
+                1
+            ]["value"]
+            for primitive in hash_action["primitives"]
+            if primitive["op"] == "assign"
+            and tuple(primitive["parameters"][0].get("value", ())) in input_fields
+        }
+        self.assertEqual(
+            [assignments[field] for field in input_fields],
+            [
+                ["scalars", "metadata_t.internal_ip"],
+                ["scalars", "metadata_t.external_ip"],
+                ["scalars", "metadata_t.internal_port"],
+                ["scalars", "metadata_t.external_port"],
+                ["ipv4", "protocol"],
+            ],
+        )
+
+    def test_bmv2_json_compiles_state_access_into_one_action(self):
+        stateful_actions = [
+            action
+            for action in self.bmv2["actions"]
+            if any(
+                primitive["op"] in {"register_read", "register_write"}
+                for primitive in action.get("primitives", [])
+            )
+        ]
+        self.assertEqual(len(stateful_actions), 1)
+        action = stateful_actions[0]
+        self.assertEqual(action["name"], "MyIngress.process_tcp_state")
+
+        reads = [
+            primitive
+            for primitive in action["primitives"]
+            if primitive["op"] == "register_read"
+        ]
+        writes = [
+            primitive
+            for primitive in action["primitives"]
+            if primitive["op"] == "register_write"
+        ]
+        self.assertEqual(
+            Counter(primitive["parameters"][1]["value"] for primitive in reads),
+            Counter({name: 1 for name in FLOW_REGISTERS}),
+        )
+        self.assertEqual(
+            {primitive["parameters"][0]["value"] for primitive in writes},
+            set(FLOW_REGISTERS),
+        )
+
+        index = {
+            "type": "field",
+            "value": ["scalars", "metadata_t.flow_index"],
+        }
+        self.assertTrue(
+            all(primitive["parameters"][2] == index for primitive in reads)
+        )
+        self.assertTrue(
+            all(primitive["parameters"][1] == index for primitive in writes)
+        )
+
+        operations = Counter(
+            primitive["op"] for primitive in action.get("primitives", [])
+        )
+        self.assertGreater(operations["_jump_if_zero"], 0)
+        self.assertGreater(operations["_jump"], 0)
+        self.assertGreater(operations["assign"], 0)
+
+        state_values = {
+            primitive["parameters"][2]["value"]
+            for primitive in writes
+            if primitive["parameters"][0]["value"] == "MyIngress.flow_state"
+            and primitive["parameters"][2]["type"] == "hexstr"
+        }
+        self.assertEqual(state_values, {"0x00", "0x01", "0x02", "0x03"})
+        self.assertTrue(
+            any(
+                primitive["parameters"][0]["value"]
+                == "MyIngress.flow_last_seen"
+                and primitive["parameters"][2]
+                == {
+                    "type": "field",
+                    "value": ["standard_metadata", "ingress_global_timestamp"],
+                }
+                for primitive in writes
+            )
+        )
 
     def test_bmv2_json_verifies_and_updates_ipv4_checksum(self):
         ipv4_checksums = [

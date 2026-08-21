@@ -17,6 +17,20 @@ const bit<2> ACL_NO_DECISION = 0;
 const bit<2> ACL_ALLOW = 1;
 const bit<2> ACL_DROP = 2;
 
+const bit<9> TCP_FLAG_FIN = 0x001;
+const bit<9> TCP_FLAG_SYN = 0x002;
+const bit<9> TCP_FLAG_RST = 0x004;
+const bit<9> TCP_FLAG_ACK = 0x010;
+
+const bit<3> FLOW_STATE_NONE = 0;
+const bit<3> TCP_STATE_SYN_SENT = 1;
+const bit<3> TCP_STATE_SYN_REPLIED = 2;
+const bit<3> TCP_STATE_ESTABLISHED = 3;
+
+const bit<32> FLOW_TABLE_SIZE = 1024;
+const bit<48> TCP_HANDSHAKE_TIMEOUT_US = 2000000;
+const bit<48> TCP_ESTABLISHED_TIMEOUT_US = 3000000;
+
 header ethernet_t {
     mac_addr_t dst_addr;
     mac_addr_t src_addr;
@@ -71,6 +85,12 @@ struct metadata_t {
     bit<16> l4_src_port;
     bit<16> l4_dst_port;
     bit<2> acl_decision;
+    bit<32> internal_ip;
+    bit<32> external_ip;
+    bit<16> internal_port;
+    bit<16> external_port;
+    bit<32> flow_index;
+    bit<1> tcp_allowed;
     bit<1> zone_hit;
     bit<1> route_hit;
     bit<1> forwarded;
@@ -139,6 +159,24 @@ control MyIngress(
         inout headers_t hdr,
         inout metadata_t meta,
         inout standard_metadata_t standard_metadata) {
+    register<bit<32>>(FLOW_TABLE_SIZE) flow_internal_ip;
+    register<bit<32>>(FLOW_TABLE_SIZE) flow_external_ip;
+    register<bit<16>>(FLOW_TABLE_SIZE) flow_internal_port;
+    register<bit<16>>(FLOW_TABLE_SIZE) flow_external_port;
+    register<bit<8>>(FLOW_TABLE_SIZE) flow_protocol;
+    register<bit<3>>(FLOW_TABLE_SIZE) flow_state;
+    register<bit<48>>(FLOW_TABLE_SIZE) flow_last_seen;
+
+    bit<32> stored_internal_ip;
+    bit<32> stored_external_ip;
+    bit<16> stored_internal_port;
+    bit<16> stored_external_port;
+    bit<8> stored_protocol;
+    bit<3> stored_state;
+    bit<48> stored_last_seen;
+    bit<48> flow_age;
+    bit<1> key_matches;
+
     action set_zone(bit<2> zone) {
         meta.ingress_zone = zone;
         meta.zone_hit = 1;
@@ -162,6 +200,119 @@ control MyIngress(
 
     action acl_drop() {
         meta.acl_decision = ACL_DROP;
+    }
+
+    action process_tcp_state() {
+        flow_state.read(stored_state, meta.flow_index);
+        flow_internal_ip.read(stored_internal_ip, meta.flow_index);
+        flow_external_ip.read(stored_external_ip, meta.flow_index);
+        flow_internal_port.read(stored_internal_port, meta.flow_index);
+        flow_external_port.read(stored_external_port, meta.flow_index);
+        flow_protocol.read(stored_protocol, meta.flow_index);
+        flow_last_seen.read(stored_last_seen, meta.flow_index);
+
+        key_matches = 0;
+        if (stored_state == FLOW_STATE_NONE) {
+            key_matches = 1;
+        } else if (stored_internal_ip == meta.internal_ip &&
+                   stored_external_ip == meta.external_ip &&
+                   stored_internal_port == meta.internal_port &&
+                   stored_external_port == meta.external_port &&
+                   stored_protocol == hdr.ipv4.protocol) {
+            key_matches = 1;
+            flow_age = standard_metadata.ingress_global_timestamp -
+                stored_last_seen;
+            if (((stored_state == TCP_STATE_SYN_SENT ||
+                  stored_state == TCP_STATE_SYN_REPLIED) &&
+                 flow_age > TCP_HANDSHAKE_TIMEOUT_US) ||
+                (stored_state == TCP_STATE_ESTABLISHED &&
+                 flow_age > TCP_ESTABLISHED_TIMEOUT_US)) {
+                flow_state.write(meta.flow_index, FLOW_STATE_NONE);
+                stored_state = FLOW_STATE_NONE;
+            }
+        }
+
+        if (key_matches == 1) {
+            if (stored_state == FLOW_STATE_NONE) {
+                if (meta.ingress_zone == ZONE_INSIDE &&
+                    meta.acl_decision == ACL_ALLOW &&
+                    hdr.tcp.flags == TCP_FLAG_SYN) {
+                    flow_internal_ip.write(
+                        meta.flow_index, meta.internal_ip);
+                    flow_external_ip.write(
+                        meta.flow_index, meta.external_ip);
+                    flow_internal_port.write(
+                        meta.flow_index, meta.internal_port);
+                    flow_external_port.write(
+                        meta.flow_index, meta.external_port);
+                    flow_protocol.write(meta.flow_index, hdr.ipv4.protocol);
+                    flow_last_seen.write(
+                        meta.flow_index,
+                        standard_metadata.ingress_global_timestamp);
+                    flow_state.write(meta.flow_index, TCP_STATE_SYN_SENT);
+                    meta.tcp_allowed = 1;
+                }
+            } else if ((stored_state == TCP_STATE_SYN_SENT ||
+                        stored_state == TCP_STATE_SYN_REPLIED ||
+                        stored_state == TCP_STATE_ESTABLISHED) &&
+                       (hdr.tcp.flags == TCP_FLAG_RST ||
+                        hdr.tcp.flags ==
+                            (TCP_FLAG_RST | TCP_FLAG_ACK))) {
+                flow_state.write(meta.flow_index, FLOW_STATE_NONE);
+                flow_last_seen.write(meta.flow_index, (bit<48>) 0);
+                meta.tcp_allowed = 1;
+            } else if (stored_state == TCP_STATE_SYN_SENT &&
+                       meta.ingress_zone == ZONE_INSIDE &&
+                       hdr.tcp.flags == TCP_FLAG_SYN) {
+                flow_last_seen.write(
+                    meta.flow_index,
+                    standard_metadata.ingress_global_timestamp);
+                meta.tcp_allowed = 1;
+            } else if (stored_state == TCP_STATE_SYN_SENT &&
+                       meta.ingress_zone == ZONE_OUTSIDE &&
+                       hdr.tcp.flags ==
+                            (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
+                flow_last_seen.write(
+                    meta.flow_index,
+                    standard_metadata.ingress_global_timestamp);
+                flow_state.write(meta.flow_index, TCP_STATE_SYN_REPLIED);
+                meta.tcp_allowed = 1;
+            } else if (stored_state == TCP_STATE_SYN_REPLIED &&
+                       meta.ingress_zone == ZONE_OUTSIDE &&
+                       hdr.tcp.flags ==
+                            (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
+                flow_last_seen.write(
+                    meta.flow_index,
+                    standard_metadata.ingress_global_timestamp);
+                meta.tcp_allowed = 1;
+            } else if (stored_state == TCP_STATE_SYN_REPLIED &&
+                       meta.ingress_zone == ZONE_INSIDE &&
+                       (hdr.tcp.flags &
+                        (TCP_FLAG_SYN | TCP_FLAG_FIN |
+                         TCP_FLAG_RST | TCP_FLAG_ACK)) == TCP_FLAG_ACK) {
+                flow_last_seen.write(
+                    meta.flow_index,
+                    standard_metadata.ingress_global_timestamp);
+                flow_state.write(meta.flow_index, TCP_STATE_ESTABLISHED);
+                meta.tcp_allowed = 1;
+            } else if (stored_state == TCP_STATE_ESTABLISHED &&
+                       (hdr.tcp.flags &
+                        (TCP_FLAG_SYN | TCP_FLAG_FIN |
+                         TCP_FLAG_RST | TCP_FLAG_ACK)) ==
+                            (TCP_FLAG_FIN | TCP_FLAG_ACK)) {
+                flow_state.write(meta.flow_index, FLOW_STATE_NONE);
+                flow_last_seen.write(meta.flow_index, (bit<48>) 0);
+                meta.tcp_allowed = 1;
+            } else if (stored_state == TCP_STATE_ESTABLISHED &&
+                       (hdr.tcp.flags &
+                        (TCP_FLAG_SYN | TCP_FLAG_FIN |
+                         TCP_FLAG_RST | TCP_FLAG_ACK)) == TCP_FLAG_ACK) {
+                flow_last_seen.write(
+                    meta.flow_index,
+                    standard_metadata.ingress_global_timestamp);
+                meta.tcp_allowed = 1;
+            }
+        }
     }
 
     table ingress_zone {
@@ -213,6 +364,12 @@ control MyIngress(
         meta.l4_src_port = 0;
         meta.l4_dst_port = 0;
         meta.acl_decision = ACL_NO_DECISION;
+        meta.internal_ip = 0;
+        meta.external_ip = 0;
+        meta.internal_port = 0;
+        meta.external_port = 0;
+        meta.flow_index = 0;
+        meta.tcp_allowed = 0;
         meta.zone_hit = 0;
         meta.route_hit = 0;
         meta.forwarded = 0;
@@ -275,13 +432,56 @@ control MyIngress(
                     if (meta.acl_decision == ACL_DROP) {
                         mark_to_drop(standard_metadata);
                     } else if (meta.ingress_zone == ZONE_INSIDE &&
-                               (meta.egress_zone == ZONE_INSIDE ||
-                                (meta.egress_zone == ZONE_OUTSIDE &&
-                                 meta.acl_decision == ACL_ALLOW))) {
-                        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
+                               meta.egress_zone == ZONE_INSIDE) {
+                        meta.forwarded = 1;
+                    } else if (hdr.tcp.isValid() &&
+                               ((meta.ingress_zone == ZONE_INSIDE &&
+                                 meta.egress_zone == ZONE_OUTSIDE) ||
+                                (meta.ingress_zone == ZONE_OUTSIDE &&
+                                 meta.egress_zone == ZONE_INSIDE))) {
+                        if (meta.ingress_zone == ZONE_INSIDE) {
+                            meta.internal_ip = hdr.ipv4.src_addr;
+                            meta.external_ip = hdr.ipv4.dst_addr;
+                            meta.internal_port = hdr.tcp.src_port;
+                            meta.external_port = hdr.tcp.dst_port;
+                        } else {
+                            meta.internal_ip = hdr.ipv4.dst_addr;
+                            meta.external_ip = hdr.ipv4.src_addr;
+                            meta.internal_port = hdr.tcp.dst_port;
+                            meta.external_port = hdr.tcp.src_port;
+                        }
+
+                        hash(
+                            meta.flow_index,
+                            HashAlgorithm.crc32,
+                            (bit<32>) 0,
+                            {
+                                meta.internal_ip,
+                                meta.external_ip,
+                                meta.internal_port,
+                                meta.external_port,
+                                hdr.ipv4.protocol
+                            },
+                            FLOW_TABLE_SIZE);
+
+                        process_tcp_state();
+
+                        if (meta.tcp_allowed == 1) {
+                            meta.forwarded = 1;
+                        } else {
+                            mark_to_drop(standard_metadata);
+                        }
+                    } else if (hdr.udp.isValid() &&
+                               meta.ingress_zone == ZONE_INSIDE &&
+                               meta.egress_zone == ZONE_OUTSIDE &&
+                               meta.acl_decision == ACL_ALLOW) {
                         meta.forwarded = 1;
                     } else {
                         mark_to_drop(standard_metadata);
+                    }
+
+                    if (meta.forwarded == 1) {
+                        hdr.ipv4.ttl = hdr.ipv4.ttl - 1;
                     }
                 }
             }
