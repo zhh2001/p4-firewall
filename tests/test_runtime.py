@@ -1,6 +1,9 @@
 import contextlib
 import io
+import signal
 import subprocess
+import sys
+import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -131,6 +134,47 @@ class RuntimeTest(unittest.TestCase):
             raise RuntimeError("shell error")
         self.network.stop.assert_called_once_with()
         self.assertIn("cleanup failed: cleanup error", stderr.getvalue())
+
+    def test_termination_handler_cleans_up_in_owner(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        cleanup = mock.Mock()
+        with runtime.termination_signals(signal.SIGTERM, cleanup=cleanup):
+            handler = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(SystemExit) as stopped:
+                handler(signal.SIGTERM, None)
+
+        cleanup.assert_called_once_with()
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_termination_handler_preserves_default_signal_in_forked_child(self):
+        script = textwrap.dedent("""\
+            import os
+            import signal
+            from firewall_runtime import termination_signals
+
+            def cleanup():
+                print("owner cleanup ran in the child", flush=True)
+
+            with termination_signals(signal.SIGTERM, cleanup=cleanup):
+                child = os.fork()
+                if child == 0:
+                    signal.raise_signal(signal.SIGTERM)
+                    os._exit(99)
+                _, status = os.waitpid(child, 0)
+                exit_code = os.waitstatus_to_exitcode(status)
+                if exit_code != -signal.SIGTERM:
+                    raise RuntimeError(f"unexpected child exit code {exit_code}")
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=runtime.ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":

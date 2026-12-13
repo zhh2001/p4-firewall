@@ -147,17 +147,38 @@ def running_firewall():
                 print(f"cleanup failed: {error}", file=sys.stderr)
 
 
-def stop_on_signal(signum, _frame):
-    raise SystemExit(128 + signum)
+@contextmanager
+def termination_signals(*signals, cleanup=None):
+    owner_pid = os.getpid()
+
+    def stop_on_signal(signum, _frame):
+        # Forked helpers inherit the topology owner's signal handlers.
+        if os.getpid() != owner_pid:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
+            return
+        try:
+            if cleanup is not None:
+                cleanup()
+        finally:
+            raise SystemExit(128 + signum)
+
+    handlers = {signum: signal.signal(signum, stop_on_signal) for signum in signals}
+    try:
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="run the P4 firewall with P4Net")
     parser.parse_args(argv)
-    signals = (signal.SIGTERM, signal.SIGHUP)
-    handlers = {signum: signal.signal(signum, stop_on_signal) for signum in signals}
     try:
-        with running_firewall() as network:
+        with (
+            termination_signals(signal.SIGTERM, signal.SIGHUP),
+            running_firewall() as network,
+        ):
             print("Firewall ready. Type 'help' for commands or 'exit' to stop.", flush=True)
             P4NetShell(network, history_file=network.log_dir / "history").run()
     except KeyboardInterrupt:
@@ -165,9 +186,6 @@ def main(argv=None):
     except (OSError, P4NetError, RuntimeError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
-    finally:
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
     return 0
 
 

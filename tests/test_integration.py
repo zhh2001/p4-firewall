@@ -23,6 +23,7 @@ from firewall_runtime import (
     THRIFT_PORT,
     configure_switch,
     running_firewall,
+    termination_signals,
 )
 
 
@@ -202,6 +203,11 @@ def stop_process(process, name, errors):
 
 class FirewallIntegrationTest(unittest.TestCase):
     resources = None
+
+    @classmethod
+    def close_runtime(cls):
+        if cls.resources is not None:
+            cls.resources.close()
 
     @classmethod
     def setUpClass(cls):
@@ -1465,16 +1471,11 @@ class FirewallIntegrationTest(unittest.TestCase):
         self.fail("could not exercise the UDP refresh window\n" + "\n".join(invalid_intervals))
 
 
-def stop_on_signal(signum, _frame):
-    try:
-        if FirewallIntegrationTest.resources is not None:
-            FirewallIntegrationTest.resources.close()
-    finally:
-        raise SystemExit(128 + signum)
-
-
 if __name__ == "__main__":
-    signal.signal(signal.SIGINT, stop_on_signal)
-    signal.signal(signal.SIGTERM, stop_on_signal)
-    signal.signal(signal.SIGHUP, stop_on_signal)
-    unittest.main()
+    with termination_signals(
+        signal.SIGINT,
+        signal.SIGTERM,
+        signal.SIGHUP,
+        cleanup=FirewallIntegrationTest.close_runtime,
+    ):
+        unittest.main()
