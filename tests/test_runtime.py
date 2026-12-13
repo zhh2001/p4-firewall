@@ -176,6 +176,50 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_integration_terminates_without_running_later_tests(self):
+        script = textwrap.dedent("""\
+            import signal
+            import sys
+            import unittest
+            from contextlib import ExitStack
+            from unittest import mock
+
+            from tests import test_integration
+
+            signum = getattr(signal, sys.argv[1])
+
+            class SignalTest(unittest.TestCase):
+                def test_interrupt(self):
+                    signal.raise_signal(signum)
+
+                def test_later(self):
+                    print("later test ran", flush=True)
+
+            def run_suite(**kwargs):
+                suite = unittest.defaultTestLoader.loadTestsFromTestCase(SignalTest)
+                result = unittest.TextTestRunner().run(suite)
+                raise SystemExit(0 if result.wasSuccessful() else 1)
+
+            resources = ExitStack()
+            resources.callback(print, "runtime closed", flush=True)
+            with (
+                mock.patch.object(test_integration.FirewallIntegrationTest, "resources", resources),
+                mock.patch.object(test_integration.unittest, "main", side_effect=run_suite),
+            ):
+                test_integration.main()
+            """)
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                result = subprocess.run(
+                    [sys.executable, "-c", script, signum.name],
+                    cwd=runtime.ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 128 + signum, result.stderr)
+                self.assertEqual(result.stdout, "runtime closed\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1471,11 +1471,23 @@ class FirewallIntegrationTest(unittest.TestCase):
         self.fail("could not exercise the UDP refresh window\n" + "\n".join(invalid_intervals))
 
 
+class IntegrationInterrupted(KeyboardInterrupt):
+    """Stop unittest and carry the exit status to the runner."""
+
+
+def main():
+    try:
+        with termination_signals(
+            signal.SIGINT,
+            signal.SIGTERM,
+            signal.SIGHUP,
+            cleanup=FirewallIntegrationTest.close_runtime,
+            exit_exception=IntegrationInterrupted,
+        ):
+            unittest.main(module=__name__)
+    except IntegrationInterrupted as interrupted:
+        raise SystemExit(interrupted.args[0]) from None
+
+
 if __name__ == "__main__":
-    with termination_signals(
-        signal.SIGINT,
-        signal.SIGTERM,
-        signal.SIGHUP,
-        cleanup=FirewallIntegrationTest.close_runtime,
-    ):
-        unittest.main()
+    main()

@@ -148,7 +148,7 @@ def running_firewall():
 
 
 @contextmanager
-def termination_signals(*signals, cleanup=None):
+def termination_signals(*signals, cleanup=None, exit_exception=SystemExit):
     owner_pid = os.getpid()
 
     def stop_on_signal(signum, _frame):
@@ -161,7 +161,7 @@ def termination_signals(*signals, cleanup=None):
             if cleanup is not None:
                 cleanup()
         finally:
-            raise SystemExit(128 + signum)
+            raise exit_exception(128 + signum)
 
     handlers = {signum: signal.signal(signum, stop_on_signal) for signum in signals}
     try:
