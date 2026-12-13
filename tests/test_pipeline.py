@@ -1,15 +1,15 @@
-import importlib.util
 import json
 import re
 import unittest
 from collections import Counter
 from pathlib import Path
 
+from firewall_runtime import INSIDE_PORTS, OUTSIDE_PORTS, build_topology
+
 
 ROOT = Path(__file__).resolve().parents[1]
 P4INFO = ROOT / "build" / "firewall.p4info.txtpb"
 BMV2_JSON = ROOT / "build" / "firewall.json"
-TOPOLOGY = ROOT / "mininet" / "topology.py"
 
 FLOW_REGISTERS = {
     "MyIngress.flow_internal_ip": (1024, 32),
@@ -20,15 +20,6 @@ FLOW_REGISTERS = {
     "MyIngress.flow_state": (1024, 3),
     "MyIngress.flow_last_seen": (1024, 48),
 }
-
-
-def load_topology_module():
-    spec = importlib.util.spec_from_file_location("firewall_topology", TOPOLOGY)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {TOPOLOGY}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class PipelineArtifactsTest(unittest.TestCase):
@@ -406,34 +397,38 @@ class PipelineArtifactsTest(unittest.TestCase):
 class TopologyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.module = load_topology_module()
-        cls.topology = cls.module.FirewallTopo()
+        cls.topology = build_topology()
+        cls.topology.validate()
 
     def test_nodes_and_switch_ports_are_deterministic(self):
-        self.assertEqual(self.topology.hosts(), ["h1", "h2", "h3"])
-        self.assertEqual(self.topology.switches(), ["s1"])
-        self.assertEqual(self.topology.port("h1", "s1"), (0, 1))
-        self.assertEqual(self.topology.port("h2", "s1"), (0, 2))
-        self.assertEqual(self.topology.port("h3", "s1"), (0, 3))
+        self.assertEqual(list(self.topology.hosts), ["h1", "h2", "h3"])
+        self.assertEqual(list(self.topology.switches), ["s1"])
+        self.assertEqual(
+            [(link.a.port, link.a.iface_name, link.b.port, link.b.iface_name)
+             for link in self.topology.links],
+            [(0, "h1-eth0", 1, "s1-eth1"),
+             (0, "h2-eth0", 2, "s1-eth2"),
+             (0, "h3-eth0", 3, "s1-eth3")],
+        )
 
     def test_host_addresses_are_deterministic(self):
         expected = {
-            "h1": ("10.0.1.1/24", "02:00:00:00:01:01"),
-            "h2": ("10.0.2.1/24", "02:00:00:00:02:01"),
-            "h3": ("10.0.3.1/24", "02:00:00:00:03:01"),
+            "h1": ("10.0.1.1/24", "02:00:00:00:01:01", "10.0.1.254"),
+            "h2": ("10.0.2.1/24", "02:00:00:00:02:01", "10.0.2.254"),
+            "h3": ("10.0.3.1/24", "02:00:00:00:03:01", "10.0.3.254"),
         }
-        for host, (ip_address, mac_address) in expected.items():
-            with self.subTest(host=host):
-                info = self.topology.nodeInfo(host)
-                self.assertEqual(info["ip"], ip_address)
-                self.assertEqual(info["mac"], mac_address)
+        for name, addresses in expected.items():
+            with self.subTest(host=name):
+                host = self.topology.hosts[name]
+                self.assertEqual((host.ip, host.mac, host.default_route), addresses)
 
     def test_zone_and_runtime_constants_are_deterministic(self):
-        self.assertEqual(self.module.INSIDE_PORTS, (1, 2))
-        self.assertEqual(self.module.OUTSIDE_PORTS, (3,))
-        self.assertEqual(self.module.DEVICE_ID, 1)
-        self.assertEqual(self.module.P4RUNTIME_PORT, 9559)
-        self.assertEqual(self.module.THRIFT_PORT, 9090)
+        self.assertEqual(INSIDE_PORTS, (1, 2))
+        self.assertEqual(OUTSIDE_PORTS, (3,))
+        switch = self.topology.switches["s1"]
+        self.assertEqual(switch.device_id, 1)
+        self.assertEqual(switch.grpc_port, 9559)
+        self.assertEqual(switch.thrift_port, 9090)
 
 
 if __name__ == "__main__":

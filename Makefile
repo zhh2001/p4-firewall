@@ -18,7 +18,7 @@ all: build
 build: $(P4_JSON) $(P4INFO) $(CONTROLLER)
 
 run: build
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) mininet/run.py
+	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m firewall_runtime
 
 $(P4_JSON) $(P4INFO) &: $(P4_SOURCE)
 	@mkdir -p $(BUILD_DIR)
@@ -35,12 +35,12 @@ test: test-unit test-integration
 test-unit: build
 	$(GO) test ./...
 	$(GO) vet ./...
-	$(PYTHON) -m compileall -q mininet tests
+	$(PYTHON) -m compileall -q firewall_runtime.py tests
 	$(PYTHON) -m unittest $(PYTHON_UNIT_TESTS) -v
 
 test-integration: build
-	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) tests/test_integration.py -v
+	$(SUDO) env PYTHONDONTWRITEBYTECODE=1 $(PYTHON) -m tests.test_integration -v
 
 clean:
-	rm -rf -- $(BUILD_DIR)
-	find mininet tests -type d -name __pycache__ -prune -exec rm -rf -- {} +
+	rm -rf -- $(BUILD_DIR) __pycache__
+	find tests -type d -name __pycache__ -prune -exec rm -rf -- {} +

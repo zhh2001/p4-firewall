@@ -1,33 +1,30 @@
 import base64
-import importlib.util
 import ipaddress
 import os
 import select
 import signal
-import shutil
 import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest
 import zlib
-from functools import partial
-from pathlib import Path
+from contextlib import ExitStack
 
-from mininet.log import setLogLevel
-from mininet.net import Mininet
 from scapy.all import AsyncSniffer, Ether, IP, IPOption_NOP, Raw, TCP, UDP
 from scapy.layers.inet import checksum
 
+from firewall_runtime import (
+    HOST_CONFIG,
+    P4RUNTIME_PORT,
+    SWITCH_NAME,
+    THRIFT_PORT,
+    configure_switch,
+    running_firewall,
+)
 
-ROOT = Path(__file__).resolve().parents[1]
-TOPOLOGY = ROOT / "mininet" / "topology.py"
-CONTROLLER = ROOT / "build" / "firewall-controller"
-P4INFO = ROOT / "build" / "firewall.p4info.txtpb"
-BMV2_JSON = ROOT / "build" / "firewall.json"
 
 INTERNAL_IP = "10.0.1.101"
 INSIDE_PEER_IP = "10.0.2.102"
@@ -57,10 +54,12 @@ PACKET_PATHS = {
 
 SEND_FRAME = """
 import base64
+import socket
 import sys
-from scapy.all import Ether, sendp
 
-sendp(Ether(base64.b64decode(sys.argv[1])), iface=sys.argv[2], verbose=False)
+with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sender:
+    sender.bind((sys.argv[2], 0))
+    sender.send(base64.b64decode(sys.argv[1]))
 """
 
 TCP_SERVER = """
@@ -167,15 +166,6 @@ print(base64.b64encode(response).decode("ascii"), flush=True)
 """
 
 
-def load_topology_module():
-    spec = importlib.util.spec_from_file_location("firewall_runtime", TOPOLOGY)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {TOPOLOGY}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def port_is_available(port):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -187,9 +177,11 @@ def port_is_available(port):
 
 
 def stop_process(process, name, errors):
-    if process is None or process.poll() is not None:
+    if process is None:
         return
     try:
+        if process.poll() is not None:
+            return
         process.terminate()
         process.wait(timeout=1)
     except ProcessLookupError:
@@ -200,237 +192,89 @@ def stop_process(process, name, errors):
             process.wait(timeout=1)
         except (ProcessLookupError, subprocess.TimeoutExpired) as error:
             errors.append(f"stop {name}: {error}")
+    finally:
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
 
 
 class FirewallIntegrationTest(unittest.TestCase):
-    topology = None
-    net = None
-    sniffer = None
-    runtime = None
-    packets = []
-    packet_condition = threading.Condition()
-    child_processes = []
-    cleanup_started = False
-    ownership_started = False
+    resources = None
 
     @classmethod
     def setUpClass(cls):
         if os.geteuid() != 0:
-            raise unittest.SkipTest("Mininet integration tests require root")
+            raise unittest.SkipTest("firewall integration tests require root")
 
-        setLogLevel("warning")
-        cls.topology = load_topology_module()
+        cls.resources = ExitStack()
+        cls.addClassCleanup(cls.resources.close)
         cls.net = None
-        cls.sniffer = None
-        cls.runtime = None
         cls.packets = []
         cls.packet_condition = threading.Condition()
         cls.child_processes = []
-        cls.cleanup_started = False
-        cls.ownership_started = False
 
-        switch_binary = shutil.which("simple_switch_grpc")
-        if switch_binary is None:
-            raise RuntimeError("simple_switch_grpc is not installed")
-        for artifact in (CONTROLLER, P4INFO, BMV2_JSON):
-            if not artifact.is_file():
-                raise RuntimeError(f"missing build artifact: {artifact}")
-        for port in (cls.topology.P4RUNTIME_PORT, cls.topology.THRIFT_PORT):
-            if not port_is_available(port):
-                raise RuntimeError(f"required test port {port} is unavailable")
-        for interface in ("s1-eth1", "s1-eth2", "s1-eth3"):
-            try:
-                socket.if_nametoindex(interface)
-            except OSError:
-                continue
-            raise RuntimeError(f"required test interface already exists: {interface}")
+        cls.resources.callback(cls.verify_network_cleanup)
+        network = cls.resources.enter_context(running_firewall())
+        cls.bmv2 = network.switch(SWITCH_NAME).bmv2
+        cls.namespaces = [host.namespace for host in network.hosts.values()]
+        cls.switch_interfaces = [link.b.iface_name for link in network.topology.links]
+        cls.log_dir = network.log_dir
+        cls.net = network
+        configure_switch(cls.net, verify_only=True)
 
-        cls.ownership_started = True
-        cls.addClassCleanup(cls.cleanup_runtime)
-        cls.runtime = tempfile.TemporaryDirectory(prefix="p4-firewall-mininet-")
-        switch = partial(
-            cls.topology.P4RuntimeSwitch,
-            executable=switch_binary,
-            runtime_dir=cls.runtime.name,
-            device_id=cls.topology.DEVICE_ID,
-            grpc_port=cls.topology.P4RUNTIME_PORT,
-            thrift_port=cls.topology.THRIFT_PORT,
-        )
-        cls.net = Mininet(controller=None, switch=switch, build=False)
-        cls.net.topo = cls.topology.FirewallTopo()
-        cls.net.build()
-        cls.net.start()
-        cls.wait_for_p4runtime()
-        cls.install_pipeline()
-
+        cls.resources.callback(cls.stop_children)
         ready = threading.Event()
         cls.sniffer = AsyncSniffer(
-            iface=["s1-eth1", "s1-eth2", "s1-eth3"],
+            iface=cls.switch_interfaces,
             store=False,
             prn=cls.record_packet,
             started_callback=ready.set,
         )
+        cls.resources.callback(cls.stop_capture)
         cls.sniffer.start()
         if not ready.wait(timeout=2):
             raise RuntimeError("packet capture did not become ready")
 
     @classmethod
-    def cleanup_runtime(cls):
-        if cls.cleanup_started or not cls.ownership_started:
-            return
-        cls.cleanup_started = True
-        errors = []
-        sniffer = cls.sniffer
-        net = cls.net
-        runtime = cls.runtime
-        switches = list(net.switches) if net is not None else []
-        nodes = list(net.hosts) + switches if net is not None else []
-        switch_processes = [(switch.name, switch._process) for switch in switches]
-        node_shells = [(node.name, node.shell) for node in nodes]
-
-        if sniffer is not None and sniffer.running:
-            try:
-                sniffer.stop()
-            except Exception as error:
-                errors.append(f"stop packet capture: {error}")
-        thread = getattr(sniffer, "thread", None)
+    def stop_capture(cls):
+        if cls.sniffer.running:
+            cls.sniffer.stop()
+        thread = cls.sniffer.thread
         if thread is not None and thread.is_alive():
-            errors.append("packet capture thread remains after cleanup")
+            raise AssertionError("packet capture thread remains after cleanup")
 
+    @classmethod
+    def stop_children(cls):
+        errors = []
         for index, process in enumerate(cls.child_processes):
             stop_process(process, f"test child {index}", errors)
-
-        if net is not None:
-            try:
-                net.stop()
-            except Exception as error:
-                errors.append(f"stop Mininet: {error}")
-                for link in net.links:
-                    try:
-                        link.stop()
-                    except Exception:
-                        pass
-                for switch in switches:
-                    try:
-                        switch.stop()
-                    except Exception:
-                        pass
-                    try:
-                        switch.terminate()
-                    except Exception:
-                        pass
-                for host in net.hosts:
-                    try:
-                        host.terminate()
-                    except Exception:
-                        pass
-
-        for name, process in switch_processes:
-            stop_process(process, f"{name} BMv2 process", errors)
-        for name, process in node_shells:
-            stop_process(process, f"{name} shell", errors)
-
-        if runtime is not None:
-            try:
-                runtime.cleanup()
-            except Exception as error:
-                errors.append(f"remove runtime directory: {error}")
-
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            interfaces_gone = True
-            for interface in ("s1-eth1", "s1-eth2", "s1-eth3"):
-                try:
-                    socket.if_nametoindex(interface)
-                    interfaces_gone = False
-                except OSError:
-                    pass
-            ports_free = all(
-                port_is_available(port)
-                for port in (
-                    cls.topology.P4RUNTIME_PORT,
-                    cls.topology.THRIFT_PORT,
-                )
-            )
-            if interfaces_gone and ports_free:
-                break
-            time.sleep(0.05)
-        else:
-            errors.append("Mininet interfaces or runtime ports remain after cleanup")
-
-        cls.sniffer = None
-        cls.net = None
-        cls.runtime = None
-        cls.ownership_started = False
-
         if errors:
-            raise AssertionError("; ".join(errors))
+            raise AssertionError("\n".join(errors))
 
     @classmethod
-    def wait_for_p4runtime(cls):
-        deadline = time.monotonic() + 5
-        switch = cls.net[cls.topology.SWITCH_NAME]
-        last_error = None
-        while time.monotonic() < deadline:
-            if switch._process is not None and switch._process.poll() is not None:
-                output = switch.log_path.read_text(encoding="utf-8", errors="replace")
-                raise RuntimeError(
-                    f"simple_switch_grpc exited with {switch._process.returncode}:\n{output}"
-                )
-            try:
-                with socket.create_connection(
-                    ("127.0.0.1", cls.topology.P4RUNTIME_PORT), timeout=0.1
-                ):
-                    return
-            except OSError as error:
-                last_error = error
-                time.sleep(0.05)
-        raise RuntimeError(f"P4Runtime endpoint did not become ready: {last_error}")
+    def verify_network_cleanup(cls):
+        if cls.net is None:
+            return
 
-    @classmethod
-    def install_pipeline(cls):
-        command = [
-            str(CONTROLLER),
-            "-address",
-            f"127.0.0.1:{cls.topology.P4RUNTIME_PORT}",
-            "-device-id",
-            str(cls.topology.DEVICE_ID),
-            "-p4info",
-            str(P4INFO),
-            "-device-config",
-            str(BMV2_JSON),
-        ]
-        result = subprocess.run(
-            command,
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        errors = []
+        if cls.bmv2.is_running():
+            errors.append("BMv2 process remains after cleanup")
+        errors.extend(
+            f"namespace {namespace.name} remains"
+            for namespace in cls.namespaces if namespace.exists
         )
-        output = result.stdout + result.stderr
-        if result.returncode != 0:
-            raise RuntimeError(f"controller failed:\n{output}")
-        if "installed pipeline and verified 9 table entries" not in output:
-            raise RuntimeError(f"controller did not verify configuration:\n{output}")
-
-        verify = subprocess.run(
-            [*command, "-verify-only"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        interfaces = {name for _, name in socket.if_nameindex()}
+        errors.extend(
+            f"interface {name} remains" for name in cls.switch_interfaces if name in interfaces
         )
-        if verify.returncode != 0:
-            raise RuntimeError(
-                f"controller verification failed:\n{verify.stdout}{verify.stderr}"
-            )
-        if verify.stdout != "verified pipeline and 9 table entries\n" or verify.stderr:
-            raise RuntimeError(
-                "controller verification returned unexpected output:\n"
-                f"{verify.stdout}{verify.stderr}"
-            )
+        errors.extend(
+            f"port {port} remains in use"
+            for port in (P4RUNTIME_PORT, THRIFT_PORT) if not port_is_available(port)
+        )
+        if cls.log_dir.exists():
+            errors.append(f"runtime directory {cls.log_dir} remains")
+        if errors:
+            raise AssertionError("\n".join(errors))
 
     @classmethod
     def record_packet(cls, packet):
@@ -467,7 +311,7 @@ class FirewallIntegrationTest(unittest.TestCase):
         packet_id = self.packet_id
         self.packet_id += 1
         path = self.packet_path(direction)
-        source = self.topology.HOST_CONFIG[path["source_host"]]
+        source = HOST_CONFIG[path["source_host"]]
         ethernet = Ether(src=source["mac"], dst=source["gateway_mac"])
         if direction == "inside":
             source_ip = internal_ip
@@ -555,30 +399,23 @@ class FirewallIntegrationTest(unittest.TestCase):
 
     def send(self, direction, frame):
         path = self.packet_path(direction)
-        host = self.net[path["source_host"]]
+        host = self.net.host(path["source_host"])
+        interface = next(iter(host.interfaces))
         encoded = base64.b64encode(bytes(frame)).decode("ascii")
-        process = host.popen(
-            [sys.executable, "-c", SEND_FRAME, encoded, host.defaultIntf().name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.child_processes.append(process)
         try:
-            stdout, stderr = process.communicate(timeout=2)
+            host.exec(
+                [sys.executable, "-c", SEND_FRAME, encoded, interface],
+                timeout=2,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError as error:
+            self.fail(f"{direction} packet sender failed: {error.stdout}{error.stderr}")
         except subprocess.TimeoutExpired:
-            process.kill()
-            stdout, stderr = process.communicate(timeout=2)
-            self.fail(f"{direction} packet sender timed out: {stdout}{stderr}")
-        self.assertEqual(
-            process.returncode,
-            0,
-            f"{direction} packet sender failed: {stdout}{stderr}",
-        )
+            self.fail(f"{direction} packet sender timed out")
 
     def forwarded_copies(self, direction, frame):
         path = self.packet_path(direction)
-        config = self.topology.HOST_CONFIG[path["destination_host"]]
+        config = HOST_CONFIG[path["destination_host"]]
         interface = path["egress_interface"]
         packet_id = frame[IP].id
         return [
@@ -610,7 +447,7 @@ class FirewallIntegrationTest(unittest.TestCase):
 
     def ingress_copies(self, direction, frame):
         path = self.packet_path(direction)
-        config = self.topology.HOST_CONFIG[path["source_host"]]
+        config = HOST_CONFIG[path["source_host"]]
         interface = path["ingress_interface"]
         return [
             packet
@@ -675,7 +512,7 @@ class FirewallIntegrationTest(unittest.TestCase):
 
         packet = copies[0]
         path = self.packet_path(direction)
-        destination = self.topology.HOST_CONFIG[path["destination_host"]]
+        destination = HOST_CONFIG[path["destination_host"]]
         self.assertEqual(packet.sniffed_on, path["egress_interface"])
         self.assertEqual(packet[Ether].src.lower(), destination["gateway_mac"])
         self.assertEqual(packet[Ether].dst.lower(), destination["mac"])
@@ -834,7 +671,7 @@ class FirewallIntegrationTest(unittest.TestCase):
                 f"{name} timed out" + (f": {'; '.join(errors)}" if errors else "")
             )
         self.assertEqual(
-            process.returncode,
+            process.poll(),
             0,
             f"{name} failed: {stdout}{stderr}",
         )
@@ -906,8 +743,8 @@ class FirewallIntegrationTest(unittest.TestCase):
             f"{direction} {protocol} socket payload: expected one forwarded packet, got {len(egress)}",
         )
 
-        source = self.topology.HOST_CONFIG["h1" if direction == "inside" else "h3"]
-        destination = self.topology.HOST_CONFIG["h3" if direction == "inside" else "h1"]
+        source = HOST_CONFIG["h1" if direction == "inside" else "h3"]
+        destination = HOST_CONFIG["h3" if direction == "inside" else "h1"]
         self.assertEqual(ingress[0][Ether].src.lower(), source["mac"])
         self.assertEqual(ingress[0][Ether].dst.lower(), source["gateway_mac"])
         self.assertEqual(egress[0][Ether].src.lower(), destination["gateway_mac"])
@@ -930,9 +767,9 @@ class FirewallIntegrationTest(unittest.TestCase):
         response,
     ):
         protocol = transport.__name__
-        inside_ip = self.topology.HOST_CONFIG["h1"]["ip"].split("/", 1)[0]
-        outside_ip = self.topology.HOST_CONFIG["h3"]["ip"].split("/", 1)[0]
-        server = self.net["h3"].popen(
+        inside_ip = HOST_CONFIG["h1"]["ip"].split("/", 1)[0]
+        outside_ip = HOST_CONFIG["h3"]["ip"].split("/", 1)[0]
+        server = self.net.host("h3").popen(
             [
                 sys.executable,
                 "-c",
@@ -944,7 +781,6 @@ class FirewallIntegrationTest(unittest.TestCase):
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
         self.child_processes.append(server)
         client = None
@@ -954,13 +790,13 @@ class FirewallIntegrationTest(unittest.TestCase):
             if not readable:
                 self.fail(f"outside {protocol} server did not become ready")
             ready = server.stdout.readline().strip()
-            if ready != "READY":
+            if ready != b"READY":
                 output = self.process_output(server, f"outside {protocol} server")
                 self.fail(
                     f"outside {protocol} server did not become ready: {ready}{output}"
                 )
 
-            client = self.net["h1"].popen(
+            client = self.net.host("h1").popen(
                 [
                     sys.executable,
                     "-c",
@@ -974,7 +810,6 @@ class FirewallIntegrationTest(unittest.TestCase):
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
             )
             self.child_processes.append(client)
             client_output = self.process_output(client, f"inside {protocol} client")
@@ -1176,7 +1011,7 @@ class FirewallIntegrationTest(unittest.TestCase):
                 self.assert_dropped("inside", frame, policy)
 
     def test_non_ipv4_is_dropped(self):
-        source = self.topology.HOST_CONFIG["h1"]
+        source = HOST_CONFIG["h1"]
         payload = b"unsupported-ethernet-token"
         frame = Ether(
             src=source["mac"],
@@ -1601,7 +1436,8 @@ class FirewallIntegrationTest(unittest.TestCase):
 
 def stop_on_signal(signum, _frame):
     try:
-        FirewallIntegrationTest.cleanup_runtime()
+        if FirewallIntegrationTest.resources is not None:
+            FirewallIntegrationTest.resources.close()
     finally:
         raise SystemExit(128 + signum)
 
@@ -1609,4 +1445,5 @@ def stop_on_signal(signum, _frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, stop_on_signal)
     signal.signal(signal.SIGTERM, stop_on_signal)
+    signal.signal(signal.SIGHUP, stop_on_signal)
     unittest.main()

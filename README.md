@@ -1,6 +1,6 @@
 # P4 Stateful IPv4 Firewall
 
-This project is a compact stateful IPv4 firewall for P4_16 `v1model`, BMv2, P4Runtime, and Mininet.
+This project is a compact stateful IPv4 firewall for P4_16 `v1model`, BMv2, P4Runtime, and P4Net.
 IPv4 forwarding, ACL evaluation, TCP state, UDP pseudo-sessions, and expiration all run in the P4 data plane.
 The Go controller only installs and verifies static configuration.
 
@@ -136,31 +136,40 @@ A normal install uses insert operations and is intended for a fresh `--no-p4` sw
 
 ## Prerequisites
 
-- Linux with root privileges for Mininet and BMv2 interfaces;
-- `p4c-bm2-ss` with P4_16 and `v1model` support;
-- `simple_switch_grpc`;
-- Mininet, Python 3, and Scapy;
-- Go 1.25.3 or a compatible newer toolchain;
-- `ip` and `ethtool`.
+- Linux 5.4 or newer with root privileges for network namespaces and BMv2
+- `p4c-bm2-ss` with P4_16 and `v1model` support
+- `simple_switch_grpc`
+- Python 3.10 or newer with `venv`, P4Net, and Scapy
+- Go 1.25.3 or a compatible newer toolchain
+- `ip`, `sysctl`, and `ethtool`
 
 The Go module pins the P4Runtime controller and protocol dependencies.
 No separate P4 toolchain installation is performed by this project.
 
 ## Build, run, and test
 
+Install the Python dependencies in a virtual environment and select its interpreter for Make. The absolute path lets `sudo` use the same environment for privileged commands.
+
+```sh
+python3 -m venv "$HOME/.venvs/p4-firewall"
+export PYTHON="$HOME/.venvs/p4-firewall/bin/python"
+"$PYTHON" -m pip install -r requirements.txt
+```
+
 ```sh
 make build
 ```
 
 Build output is written under ignored `build/`.
-To start the topology, install and verify the pipeline, and enter the Mininet CLI:
+Start the topology, install and verify the pipeline, and enter the P4Net shell.
 
 ```sh
 make run
 ```
 
-The runtime requires ports 9559 and 9090 and the deterministic interface names to be free.
-Enter `exit` in the Mininet CLI to stop the owned switch, hosts, links, and temporary runtime directory.
+P4Net starts BMv2 in external-controller mode. The Go controller installs and verifies the pipeline and static entries before the shell opens.
+Ports 9559 and 9090, switch interfaces `s1-eth1` through `s1-eth3`, and network namespace names `h1`, `h2`, and `h3` must be available.
+Use `h1 cmd ip neigh show` to inspect the inside host's gateway neighbor. Enter `exit` to stop the switch and remove the host namespaces, links, and temporary runtime directory.
 
 Run all build, controller, artifact, and packet-level integration tests with:
 
@@ -168,10 +177,10 @@ Run all build, controller, artifact, and packet-level integration tests with:
 make test
 ```
 
-`make test-unit` does not create Mininet links.
+`make test-unit` runs without root and uses the topology definition without creating links.
 `make test-integration` runs the privileged live topology suite.
 The packet tests exercise real TCP and UDP sockets plus crafted traffic for ACL boundaries, TCP transitions, UDP expiry, deterministic CRC32 collisions, fragments, malformed headers, route misses, TTL, checksum recomputation, MAC rewriting, and duplicate forwarding.
-Captures remain in memory; BMv2 logs, sockets, and other runtime files use temporary directories and are removed during cleanup.
+Captures remain in memory. BMv2 logs and shell history are removed with the temporary runtime directory.
 
 Remove project-generated build output and Python bytecode with:
 
