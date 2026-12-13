@@ -58,8 +58,9 @@ import socket
 import sys
 
 with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sender:
-    sender.bind((sys.argv[2], 0))
-    sender.send(base64.b64decode(sys.argv[1]))
+    sender.bind((sys.argv[1], 0))
+    for frame in sys.argv[2:]:
+        sender.send(base64.b64decode(frame))
 """
 
 TCP_SERVER = """
@@ -397,17 +398,14 @@ class FirewallIntegrationTest(unittest.TestCase):
         frame[IP].chksum = None
         return Ether(bytes(frame))
 
-    def send(self, direction, frame):
+    def send(self, direction, *frames):
         path = self.packet_path(direction)
         host = self.net.host(path["source_host"])
         interface = next(iter(host.interfaces))
-        encoded = base64.b64encode(bytes(frame)).decode("ascii")
+        command = [sys.executable, "-c", SEND_FRAME, interface]
+        command.extend(base64.b64encode(bytes(frame)).decode("ascii") for frame in frames)
         try:
-            host.exec(
-                [sys.executable, "-c", SEND_FRAME, encoded, interface],
-                timeout=2,
-                capture_output=True,
-            )
+            host.exec(command, timeout=2, capture_output=True)
         except subprocess.CalledProcessError as error:
             self.fail(f"{direction} packet sender failed: {error.stdout}{error.stderr}")
         except subprocess.TimeoutExpired:
@@ -480,6 +478,9 @@ class FirewallIntegrationTest(unittest.TestCase):
 
     def assert_forwarded(self, direction, frame, policy):
         self.send(direction, frame)
+        self.verify_forwarded(direction, frame, policy)
+
+    def verify_forwarded(self, direction, frame, policy):
         self.wait_for_ingress(direction, frame, policy)
         deadline = time.monotonic() + 1
         with self.packet_condition:
@@ -542,6 +543,9 @@ class FirewallIntegrationTest(unittest.TestCase):
                 if remaining <= 0:
                     break
                 self.packet_condition.wait(timeout=remaining)
+        self.verify_dropped(direction, frame, policy)
+
+    def verify_dropped(self, direction, frame, policy):
         copies = self.egress_copies(direction, frame)
         protocol = self.protocol_name(frame)
         self.assertEqual(
@@ -549,6 +553,15 @@ class FirewallIntegrationTest(unittest.TestCase):
             [],
             f"{direction} {protocol} {policy}: expected drop, observed {len(copies)} forwarded packet(s)",
         )
+
+    def assert_forwarded_after_drops(self, direction, probes, reply, policy):
+        # Send through one ingress before capture waits consume the flow's timeout.
+        self.send(direction, *(frame for frame, _ in probes), reply)
+        for frame, description in probes:
+            self.wait_for_ingress(direction, frame, description)
+        self.verify_forwarded(direction, reply, policy)
+        for frame, description in probes:
+            self.verify_dropped(direction, frame, description)
 
     def ethernet_payload_copies(self, interface, ether_type, payload):
         return [
@@ -1078,23 +1091,25 @@ class FirewallIntegrationTest(unittest.TestCase):
             self.packet("inside", 30900, 80, "S"),
             "state-machine transition probe SYN",
         )
-        self.assert_dropped(
+        self.assert_forwarded_after_drops(
             "outside",
-            self.packet("outside", 30900, 80, "A"),
-            "ACK is invalid while waiting for SYN+ACK",
-        )
-        self.assert_forwarded(
-            "outside",
+            [
+                (
+                    self.packet("outside", 30900, 80, "A"),
+                    "ACK is invalid while waiting for SYN+ACK",
+                ),
+            ],
             self.packet("outside", 30900, 80, "SA"),
             "valid SYN+ACK after rejected transition",
         )
-        self.assert_dropped(
+        self.assert_forwarded_after_drops(
             "inside",
-            self.packet("inside", 30900, 80, "S"),
-            "SYN is invalid while waiting for final ACK",
-        )
-        self.assert_forwarded(
-            "inside",
+            [
+                (
+                    self.packet("inside", 30900, 80, "S"),
+                    "SYN is invalid while waiting for final ACK",
+                ),
+            ],
             self.packet("inside", 30900, 80, "A"),
             "valid ACK after rejected transition",
         )
@@ -1115,23 +1130,16 @@ class FirewallIntegrationTest(unittest.TestCase):
             self.packet("outside", 31000, 80, "PA", payload=b"tcp-response-token"),
             "established response payload",
         )
-        self.assert_dropped(
+        self.assert_forwarded_after_drops(
             "outside",
-            self.packet("outside", 31000, 81, "A"),
-            "wrong external source port",
-        )
-        self.assert_dropped(
-            "outside",
-            self.packet("outside", 31001, 80, "A"),
-            "wrong internal destination port",
-        )
-        self.assert_dropped(
-            "outside",
-            self.packet("outside", 31000, 80, "A", external_ip="10.0.3.104"),
-            "wrong external source address",
-        )
-        self.assert_forwarded(
-            "outside",
+            [
+                (self.packet("outside", 31000, 81, "A"), "wrong external source port"),
+                (self.packet("outside", 31001, 80, "A"), "wrong internal destination port"),
+                (
+                    self.packet("outside", 31000, 80, "A", external_ip="10.0.3.104"),
+                    "wrong external source address",
+                ),
+            ],
             self.packet("outside", 31000, 80, "A"),
             "valid tuple after wrong-tuple probes",
         )
@@ -1209,13 +1217,14 @@ class FirewallIntegrationTest(unittest.TestCase):
             self.packet("inside", collision_a, 443, "S"),
             "flow A recreates its expired state",
         )
-        self.assert_dropped(
+        self.assert_forwarded_after_drops(
             "outside",
-            self.packet("outside", collision_b, 443, "SA"),
-            f"collision flow B cannot inherit slot {index_b}",
-        )
-        self.assert_forwarded(
-            "outside",
+            [
+                (
+                    self.packet("outside", collision_b, 443, "SA"),
+                    f"collision flow B cannot inherit slot {index_b}",
+                ),
+            ],
             self.packet("outside", collision_a, 443, "SA"),
             "collision probe leaves flow A intact",
         )
