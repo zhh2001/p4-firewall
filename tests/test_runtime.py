@@ -138,8 +138,11 @@ class RuntimeTest(unittest.TestCase):
     def test_termination_handler_cleans_up_in_owner(self):
         previous = signal.getsignal(signal.SIGTERM)
         cleanup = mock.Mock()
-        with runtime.termination_signals(signal.SIGTERM, cleanup=cleanup):
+        with runtime.termination_signals(signal.SIGTERM, cleanup=cleanup) as install_handlers:
             handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            install_handlers()
+            self.assertIs(signal.getsignal(signal.SIGTERM), handler)
             with self.assertRaises(SystemExit) as stopped:
                 handler(signal.SIGTERM, None)
 
@@ -180,6 +183,7 @@ class RuntimeTest(unittest.TestCase):
         script = textwrap.dedent("""\
             import signal
             import sys
+            import threading
             import unittest
             from contextlib import ExitStack
             from unittest import mock
@@ -187,10 +191,12 @@ class RuntimeTest(unittest.TestCase):
             from tests import test_integration
 
             signum = getattr(signal, sys.argv[1])
+            test_lock = threading.Lock()
 
             class SignalTest(unittest.TestCase):
                 def test_interrupt(self):
-                    signal.raise_signal(signum)
+                    with test_lock:
+                        signal.raise_signal(signum)
 
                 def test_later(self):
                     print("later test ran", flush=True)
@@ -200,8 +206,11 @@ class RuntimeTest(unittest.TestCase):
                 result = unittest.TextTestRunner().run(suite)
                 raise SystemExit(0 if result.wasSuccessful() else 1)
 
+            def close_runtime():
+                print(f"runtime closed, test lock held={test_lock.locked()}", flush=True)
+
             resources = ExitStack()
-            resources.callback(print, "runtime closed", flush=True)
+            resources.callback(close_runtime)
             with (
                 mock.patch.object(test_integration.FirewallIntegrationTest, "resources", resources),
                 mock.patch.object(test_integration.unittest, "main", side_effect=run_suite),
@@ -218,7 +227,7 @@ class RuntimeTest(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertEqual(result.returncode, 128 + signum, result.stderr)
-                self.assertEqual(result.stdout, "runtime closed\n")
+                self.assertEqual(result.stdout, "runtime closed, test lock held=False\n")
 
 
 if __name__ == "__main__":

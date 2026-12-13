@@ -203,6 +203,7 @@ def stop_process(process, name, errors):
 
 class FirewallIntegrationTest(unittest.TestCase):
     resources = None
+    install_signal_handlers = None
 
     @classmethod
     def close_runtime(cls):
@@ -229,26 +230,36 @@ class FirewallIntegrationTest(unittest.TestCase):
         cls.log_dir = network.log_dir
         cls.net = network
         configure_switch(cls.net, verify_only=True)
+        if cls.install_signal_handlers is not None:
+            # Stop capture through the runner before P4Net tears down the links.
+            cls.install_signal_handlers()
 
         cls.resources.callback(cls.stop_children)
-        ready = threading.Event()
+        cls.capture_ready = threading.Event()
         cls.sniffer = AsyncSniffer(
             iface=cls.switch_interfaces,
             store=False,
             prn=cls.record_packet,
-            started_callback=ready.set,
+            started_callback=cls.capture_ready.set,
         )
         cls.resources.callback(cls.stop_capture)
         cls.sniffer.start()
-        if not ready.wait(timeout=2):
+        if not cls.capture_ready.wait(timeout=2):
             raise RuntimeError("packet capture did not become ready")
 
     @classmethod
     def stop_capture(cls):
-        if cls.sniffer.running:
-            cls.sniffer.stop()
         thread = cls.sniffer.thread
-        if thread is not None and thread.is_alive():
+        if thread is None:
+            return
+        if thread.ident is None or thread.is_alive():
+            cls.capture_ready.wait(timeout=2)
+        if thread.ident is None:
+            return
+        if cls.sniffer.running:
+            cls.sniffer.stop(join=False)
+        cls.sniffer.join(timeout=2)
+        if thread.is_alive():
             raise AssertionError("packet capture thread remains after cleanup")
 
     @classmethod
@@ -1476,17 +1487,20 @@ class IntegrationInterrupted(KeyboardInterrupt):
 
 
 def main():
-    try:
-        with termination_signals(
-            signal.SIGINT,
-            signal.SIGTERM,
-            signal.SIGHUP,
-            cleanup=FirewallIntegrationTest.close_runtime,
-            exit_exception=IntegrationInterrupted,
-        ):
+    with termination_signals(
+        signal.SIGINT,
+        signal.SIGTERM,
+        signal.SIGHUP,
+        exit_exception=IntegrationInterrupted,
+    ) as install_handlers:
+        FirewallIntegrationTest.install_signal_handlers = install_handlers
+        try:
             unittest.main(module=__name__)
-    except IntegrationInterrupted as interrupted:
-        raise SystemExit(interrupted.args[0]) from None
+        except IntegrationInterrupted as interrupted:
+            FirewallIntegrationTest.close_runtime()
+            raise SystemExit(interrupted.args[0]) from None
+        finally:
+            FirewallIntegrationTest.install_signal_handlers = None
 
 
 if __name__ == "__main__":

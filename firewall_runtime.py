@@ -163,9 +163,12 @@ def termination_signals(*signals, cleanup=None, exit_exception=SystemExit):
         finally:
             raise exit_exception(128 + signum)
 
-    handlers = {signum: signal.signal(signum, stop_on_signal) for signum in signals}
+    def install_handlers():
+        return {signum: signal.signal(signum, stop_on_signal) for signum in signals}
+
+    handlers = install_handlers()
     try:
-        yield
+        yield install_handlers
     finally:
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
