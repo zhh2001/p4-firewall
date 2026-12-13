@@ -30,6 +30,7 @@ INTERNAL_IP = "10.0.1.101"
 INSIDE_PEER_IP = "10.0.2.102"
 EXTERNAL_IP = "10.0.3.103"
 OBSERVATION_WINDOW = 0.2
+UDP_SESSION_TIMEOUT = 2.0
 
 PACKET_PATHS = {
     "inside": {
@@ -475,6 +476,7 @@ class FirewallIntegrationTest(unittest.TestCase):
             1,
             f"{direction} {protocol} {policy}: expected one ingress packet, got {len(copies)}",
         )
+        return copies[0]
 
     def assert_forwarded(self, direction, frame, policy):
         self.send(direction, frame)
@@ -1358,29 +1360,7 @@ class FirewallIntegrationTest(unittest.TestCase):
                 f"valid tuple remains after {policy}",
             )
 
-        time.sleep(1.25)
-        self.assert_forwarded(
-            "inside",
-            self.udp_packet(
-                "inside",
-                internal_port,
-                external_port,
-                payload=b"udp-refresh-token",
-            ),
-            "outbound datagram refreshes pseudo-session",
-        )
-        time.sleep(1.0)
-        self.assert_forwarded(
-            "outside",
-            self.udp_packet(
-                "outside",
-                internal_port,
-                external_port,
-                payload=b"udp-after-refresh-token",
-            ),
-            "response survives beyond the original timeout",
-        )
-        time.sleep(2.25)
+        time.sleep(UDP_SESSION_TIMEOUT + 0.25)
         self.assert_dropped(
             "outside",
             self.udp_packet(
@@ -1441,6 +1421,48 @@ class FirewallIntegrationTest(unittest.TestCase):
             ),
             "UDP collision probe leaves flow A intact",
         )
+
+    def test_udp_outbound_activity_refreshes_pseudo_session(self):
+        invalid_intervals = []
+        # Each timing attempt uses a fresh flow slot.
+        for internal_port in (42100, 42101, 42102):
+            request = self.udp_packet("inside", internal_port, 9000, payload=b"udp-timed-request-token")
+            refresh = self.udp_packet("inside", internal_port, 9000, payload=b"udp-refresh-token")
+            response = self.udp_packet("outside", internal_port, 9000, payload=b"udp-after-refresh-token")
+
+            self.send("inside", request)
+            time.sleep(1.1)
+            self.send("inside", refresh)
+            time.sleep(1.1)
+            self.send("outside", response)
+
+            checks = (
+                ("inside", request, "initial timed UDP request"),
+                ("inside", refresh, "outbound UDP refresh packet"),
+                ("outside", response, "response survives beyond the original timeout"),
+            )
+            opened_at, refreshed_at, replied_at = (
+                self.wait_for_ingress(*check).time for check in checks
+            )
+            refresh_age = refreshed_at - opened_at
+            response_age = replied_at - refreshed_at
+            original_age = replied_at - opened_at
+
+            for check in checks[:2]:
+                self.verify_forwarded(*check)
+            if (
+                0 < refresh_age < UDP_SESSION_TIMEOUT
+                and 0 < response_age < UDP_SESSION_TIMEOUT
+                and original_age > UDP_SESSION_TIMEOUT
+            ):
+                self.verify_forwarded(*checks[2])
+                return
+            invalid_intervals.append(
+                f"port {internal_port}: refresh at {refresh_age:.3f}s, "
+                f"response {response_age:.3f}s after refresh, {original_age:.3f}s total"
+            )
+
+        self.fail("could not exercise the UDP refresh window\n" + "\n".join(invalid_intervals))
 
 
 def stop_on_signal(signum, _frame):
